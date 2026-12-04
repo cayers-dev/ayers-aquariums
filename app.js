@@ -1617,13 +1617,16 @@
         sync();
       },
       onSubmit: (vals, form) => {
-        const sched = vals.schedule || "days";
+        // Radio groups are read off the form: the serializer keeps the last input
+        // of a repeated name, not the one that is checked.
+        const radio = (name, fallback) => (($("input[name=" + name + "]:checked", form) || {}).value) || fallback;
+        const sched = radio("schedule", "days");
         const dow = $$("input[name=dow]:checked", form).map(x => x.value);
         if (sched === "weekdays" && !dow.length) throw new Error("Pick at least one day of the week.");
         const payload = { tankId: t ? t["Tank ID"] : vals.tankId, productId: t ? t["Product ID"] : vals.productId,
                           reason: vals.reason, doseAmount: vals.doseAmount, doseUnit: vals.doseUnit,
                           schedule: sched, everyDays: vals.everyDays, daysOfWeek: dow.join(","),
-                          endsOn: vals.endsOn || "doses", totalDoses: vals.totalDoses, endDate: vals.endDate,
+                          endsOn: radio("endsOn", "doses"), totalDoses: vals.totalDoses, endDate: vals.endDate,
                           startDate: vals.startDate, waterChange: vals.waterChange,
                           removeCarbon: !!vals.removeCarbon, notes: vals.notes };
         if (!t && !payload.productId) throw new Error("Choose a medication or supplement.");
@@ -1700,7 +1703,9 @@
           const num = label.match(/[\d.]+/);
           if (num && amount && !amount.value) amount.value = num[0];
           if (unit && !unit.value) {
-            const hit = units.find(u => new RegExp("\\b" + u.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(label));
+            // A label reading "1 packet per 10 gal" should still find the "packets" unit.
+            const stem = w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/s$/i, "");
+            const hit = units.find(u => new RegExp("\\b" + stem(u.value) + "s?\\b", "i").test(label));
             if (hit) unit.value = hit.value;
           }
         };
