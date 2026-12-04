@@ -52,7 +52,17 @@ function apiPriceTab_(name, headers, widths, formats) {
       sheet.setFrozenRows(1);
       Object.keys(widths || {}).forEach(c => sheet.setColumnWidth(Number(c), widths[c]));
       Object.keys(formats || {}).forEach(a1 => sheet.getRange(a1).setNumberFormat(formats[a1]));
+      return sheet;
    }
+   // A tab built before a column existed gets it added at the end, so a release
+   // that adds a field doesn't silently drop it on every write.
+   const have = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getValues()[0]
+                     .map(h => String(h).trim());
+   headers.forEach(h => {
+      if (have.indexOf(h) !== -1) return;
+      sheet.getRange(1, sheet.getLastColumn() + 1).setValue(h).setFontWeight("bold").setBackground("#d9d9d9");
+      have.push(h);
+   });
    return sheet;
 }
 function apiPriceItemsSheet_() {

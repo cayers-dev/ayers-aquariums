@@ -44,11 +44,19 @@ function apiTreatmentsBootstrap_(lists) {
    const strip = r => { const o = Object.assign({}, r); delete o._row; return o; };
    lists = lists || apiReadLists_(apiSs_());
    const doses = apiReadTreatmentDoses_();
-   const counts = {};
-   doses.forEach(function (d) { const t = String(d["Treatment ID"] || ""); if (t) counts[t] = (counts[t] || 0) + 1; });
+   const counts = {}, latest = {};
+   doses.forEach(function (d) {
+      const t = String(d["Treatment ID"] || "");
+      if (!t) return;
+      counts[t] = (counts[t] || 0) + 1;
+      const given = d["Given At"] instanceof Date ? d["Given At"] : new Date(d["Given At"]);
+      if (!isNaN(given.getTime()) && (!latest[t] || given > latest[t])) latest[t] = given;
+   });
    const treatments = apiReadTreatments_().map(function (r) {
       const o = strip(r);
-      o.nextDose = apiNextDoseDate_(r, counts[r["Treatment ID"]] || 0);
+      const id = r["Treatment ID"];
+      o.nextDose = apiNextDoseDate_(r, counts[id] || 0, latest[id] || null);
+      o.lastDose = latest[id] ? Utilities.formatDate(latest[id], apiSs_().getSpreadsheetTimeZone(), "yyyy-MM-dd HH:mm") : "";
       o.how = apiTreatmentHow_(r);
       return o;
    });
@@ -143,8 +151,9 @@ function apiWeekdayLabel_(stored) {
 }
 
 // When the next dose is due, or "" when the course has no more to give.
-// `after` is the last dose given, or the start date for a course not yet begun.
-function apiNextDoseDate_(rec, doseCount, today) {
+// It counts from the last dose actually given, not from the calendar: a course
+// dosed this morning is due next time round, not still due today.
+function apiNextDoseDate_(rec, doseCount, lastDose, today) {
    if (String(rec["Status"]) !== "Active") return "";
    const start = rec["Start Date"] instanceof Date ? rec["Start Date"] : new Date(rec["Start Date"]);
    if (isNaN(start.getTime())) return "";
@@ -152,12 +161,16 @@ function apiNextDoseDate_(rec, doseCount, today) {
    if (ends === "doses" && rec["Total Doses"] !== "" && doseCount >= Number(rec["Total Doses"])) return "";
    const now = today || new Date();
    const midnight = function (d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
+   const last = lastDose ? (lastDose instanceof Date ? lastDose : new Date(lastDose)) : null;
+   const lastDay = last && !isNaN(last.getTime()) ? midnight(last) : null;
    let next;
    if (String(rec["Days Of Week"] || "").trim()) {
       // Mon=1 … Sun=7, which is getDay() with Sunday moved to the end.
       const want = {};
       String(rec["Days Of Week"]).split(",").forEach(function (n) { want[Number(n)] = true; });
-      let d = midnight(now < start ? start : now);
+      // After a dose, look strictly past that day; otherwise from today or the start.
+      let d = lastDay ? new Date(lastDay.getFullYear(), lastDay.getMonth(), lastDay.getDate() + 1)
+                      : midnight(now < start ? start : now);
       for (var i = 0; i < 14; i++) {
          const dow = d.getDay() === 0 ? 7 : d.getDay();
          if (want[dow]) { next = d; break; }
@@ -165,11 +178,8 @@ function apiNextDoseDate_(rec, doseCount, today) {
       }
    } else {
       const every = Number(rec["Every Days"]) || 1;
-      let d = midnight(start);
-      const from = midnight(now);
-      // Step forward from the start in whole intervals until it reaches today.
-      while (d < from) d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + every);
-      next = d;
+      next = lastDay ? new Date(lastDay.getFullYear(), lastDay.getMonth(), lastDay.getDate() + every)
+                     : midnight(start);
    }
    if (!next) return "";
    if (ends === "date" && rec["End Date"]) {
@@ -309,7 +319,7 @@ function apiLogDose_(req, user) {
    const ends = String(rec["Ends On"] || (rec["Total Doses"] === "" ? "manual" : "doses"));
    let why = "";
    if (ends === "doses" && rec["Total Doses"] !== "" && no >= Number(rec["Total Doses"])) why = "last dose given";
-   else if (ends === "date" && !apiNextDoseDate_(rec, no)) why = "past its finish date";
+   else if (ends === "date" && !apiNextDoseDate_(rec, no, given)) why = "past its finish date";
    if (why) {
       apiWriteChanges_(apiTreatmentsSheet_(), rec._row, rec, { "Status": "Completed", "Ended At": new Date() });
       apiLog_(user, "Edit", TRT_CONFIG.sheetName, rec["Treatment ID"], "Status: Active → Completed (" + why + ")");

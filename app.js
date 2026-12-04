@@ -694,6 +694,7 @@
       case "users": view = isAdmin() ? viewUsers() : viewTanks(); break;
       case "roles": view = isAdmin() ? viewRoles() : viewHome(); break;
       case "changelog": view = isAdmin() ? viewChangeLog() : viewHome(); break;
+      case "tanktests": view = route.args[0] ? viewTankTests(route.args[0]) : viewTanks(); break;
       case "lists": view = can("manageLists") ? viewLists() : viewHome(); break;
       case "wish": view = route.args[0] ? viewWish(route.args[0]) : viewWishlist(); break;
       case "account": view = viewAccount(); break;
@@ -1369,20 +1370,21 @@
     const days = trtWeekdays(t);
     const doses = dosesFor(t["Treatment ID"]);
     const start = midnight(parseDT(t["Start Date"]));
+    const last = doses.map(d => parseDT(d["Given At"])).filter(Boolean).sort((a, b) => b - a)[0];
+    const lastDay = last ? midnight(last) : null;
     if (days.length) {
-      // The next of the chosen weekdays, from today or the start, whichever is later.
+      // After a dose, look strictly past that day; otherwise from today or the start.
       const today = midnight(new Date());
-      let d = new Date(Math.max(today, start || today));
+      let d = lastDay ? new Date(lastDay.getFullYear(), lastDay.getMonth(), lastDay.getDate() + 1)
+                      : new Date(Math.max(today, start || today));
       for (let i = 0; i < 14; i++) {
         if (days.indexOf(d.getDay() === 0 ? 7 : d.getDay()) !== -1) return d;
         d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
       }
       return null;
     }
-    if (!doses.length) return start;
-    const last = doses.map(d => parseDT(d["Given At"])).filter(Boolean).sort((a, b) => b - a)[0];
-    if (!last) return start;
-    const d = midnight(last);
+    if (!lastDay) return start;
+    const d = new Date(lastDay.getFullYear(), lastDay.getMonth(), lastDay.getDate());
     d.setDate(d.getDate() + (Number(t["Every Days"]) || 1));
     return d;
   }
@@ -5141,16 +5143,49 @@
     };
   }
 
+  const tankSessions = tankId => state.waterSessions
+    .filter(s => s["Tank ID"] === tankId && isLive(s))
+    .sort((x, y) => parseDT(y["Tested At"]) - parseDT(x["Tested At"]));
+
+  // One row per session: when it was taken, how many readings, how they landed.
+  function sessionRow(s) {
+    const rs = state.waterTests.filter(r => r["Session ID"] === s["Session ID"] && isLive(r));
+    return '<div class="list-item" data-act="water-session" data-id="' + esc(s["Session ID"]) + '"><div class="body">' +
+      '<div class="title">' + esc(fmtDT(s["Tested At"])) + '</div>' +
+      '<div class="sub">' + esc([rs.length + " reading" + (rs.length === 1 ? "" : "s"), s["Method"],
+                                 personName(s["Tested By"]), s["Notes"]].filter(Boolean).join(" \u00b7 ")) + '</div></div>' +
+      countPills(resultCounts(rs)) + '</div>';
+  }
+
+  // Every test ever taken on one tank, each one openable.
+  function viewTankTests(tankId) {
+    const all = tankSessions(tankId);
+    const shown = state.allTankTests ? all : all.slice(0, 30);
+    return {
+      title: "Past tests \u00b7 " + tankName(tankId), back: true,
+      html: '<div class="actions" style="margin:0 0 12px">' +
+          (canLogTank(tankId) ? '<button class="btn primary" data-act="log-water" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'Log water test</button>' : "") +
+          '<a class="btn" href="#/water/' + encodeURIComponent(tankId) + '">Trends</a></div>' +
+        '<div class="card list">' + (shown.map(sessionRow).join("") || '<div class="empty">No water tests yet.</div>') + '</div>' +
+        (all.length > shown.length
+          ? '<div class="actions"><button class="btn" data-act="all-tank-tests">Show all ' + all.length + '</button></div>' : "") +
+        (all.length ? '<p class="hint">' + esc(plural(all.length, "test")) + ' on this tank. Tap one to see its readings.</p>' : "")
+    };
+  }
+
   function waterSection(tankId) {
     const types = activeTypes();
     const latest = types.map(t => { const p = readings(tankId, t["Test Type ID"], true); return p.length ? { t: t, r: p[p.length - 1] } : null; }).filter(Boolean);
+    const sessions = tankSessions(tankId);
+    const lastAt = sessions.length ? parseDT(sessions[0]["Tested At"]) : null;
     return '<div class="section"><div class="section-head"><h3>Water tests</h3>' +
+      '<a class="btn small" href="#/tanktests/' + encodeURIComponent(tankId) + '">Past tests</a>' +
       '<a class="btn small" href="#/water/' + encodeURIComponent(tankId) + '">Trends</a></div>' +
       '<div class="card pad">' +
       (latest.length ? '<div class="latest-grid">' + latest.map(x => '<div class="lg-item' + (x.r["Result"] === "High" || x.r["Result"] === "Low" ? " off" : "") + '">' +
         '<div class="k">' + esc(x.t["Name"]) + '</div><div class="v">' + esc(fmtNum(x.r["Value"]) + unitsOf(x.t)) +
         (x.r["Result"] === "High" ? " ▲" : x.r["Result"] === "Low" ? " ▼" : "") + '</div></div>').join("") + '</div>' +
-        '<div class="sub">Latest of each test</div>'
+        '<div class="sub">' + esc(lastAt ? "Last tested " + fmtDT(sessions[0]["Tested At"]) + " \u00b7 " + daysAgo(sessions[0]["Tested At"]) : "Latest of each test") + '</div>'
         : '<div class="empty">No water tests yet</div>') +
       (canLogTank(tankId) ? '<div class="actions"><button class="btn primary" data-act="log-water" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'Log water test</button></div>' : "") +
       '</div></div>';
@@ -5932,6 +5967,7 @@
       case "log-dose": logDoseForm(d.id); break;
       case "one-off-dose": oneOffDoseForm(d.tank || "", d.product || ""); break;
       case "all-one-offs": state.allOneOffs = true; render(); break;
+      case "all-tank-tests": state.allTankTests = true; render(); break;
       case "edit-dose": editDoseForm(d.id); break;
       case "delete-treatment": deleteTreatmentForm(d.id); break;
       case "trt-status": write("setTreatmentStatus", { id: d.id, status: d.status }, d.status === "Active" ? "Treatment started again" : "Treatment stopped"); break;
@@ -6064,7 +6100,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "72";
+  const APP_VERSION = "73";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });
