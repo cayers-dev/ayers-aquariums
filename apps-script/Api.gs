@@ -66,6 +66,7 @@ const API_FIELD_LISTS = {
                       "Status": ["Tank Status", true, "Status"], "Vendor": ["Vendor", false] },
    species:         { "Category": ["Fish Category", true], "Water Zone": ["Water Zone", true],
                       "Group Type": ["Group Type", true], "Difficulty": ["Difficulty", true],
+                      "Temperament": ["Temperament", false],
                       "Status": ["Status", true] },
    equipment:       { "Category": ["Equipment Type", true], "Manufacturer": ["Manufacturer", false],
                       "Filter Model": ["Filter Model", false], "Status": ["Status", true] },
@@ -76,7 +77,18 @@ const API_FIELD_LISTS = {
                       "Placement": ["Plant Placement", false],
                       "Primary Nutrient Source": ["Plant Nutrient Source", false],
                       "Growth Rate": ["Plant Growth Rate", false] },
-   medications:     { "Stock": ["Stock Status", true] },
+   // The safety and handling fields used to hold whole sentences, which is why no
+   // two records agreed. Each is a short list now, with the sentence moved to the
+   // matching "… Note" column beside it.
+   medications:     { "Stock": ["Stock Status", true],
+                      "Manufacturer": ["Manufacturer", false],
+                      "Water Type": ["Water Type", false, null, true],
+                      "Product Type": ["Product Type", false],
+                      "Fish Safe": ["Safety", false], "Shrimp Safe": ["Safety", false],
+                      "Snail Safe": ["Safety", false], "Plant Safe": ["Safety", false],
+                      "Biofilter Safe": ["Safety", false],
+                      "Remove Carbon / Chemical Media": ["Yes No", false],
+                      "UV Sterilizer": ["UV Handling", false] },
    foods:           { "Food Type": ["Food Type", true], "Manufacturer": ["Manufacturer", false],
                       "Status": ["Status", true], "Stock": ["Stock Status", true] },
    // How often a food is fed, on the assignment that puts it in a tank (Foods.gs).
@@ -184,6 +196,7 @@ function apiRoute_(req, user) {
       case "setTreatmentStatus":  return apiWrite_(() => apiSetTreatmentStatus_(req, user));
       case "deleteTreatment":     return apiWrite_(() => apiDeleteTreatment_(req, user));
       case "logDose":             return apiWrite_(() => apiLogDose_(req, user));
+      case "logOneOffDose":       return apiWrite_(() => apiLogOneOffDose_(req, user));
       case "updateDose":          return apiWrite_(() => apiUpdateDose_(req, user));
       case "deleteDose":          return apiWrite_(() => apiDeleteDose_(req, user));
       case "setStock":            return apiWrite_(() => apiSetStock_(req, user));
@@ -469,6 +482,8 @@ function apiSchema_(table, lists) {
          if (h === def.id || h === "Test Type ID") f.readOnly = true;
          if (listDefs[h]) {
             f.type = "list"; f.options = lists[listDefs[h][0]] || (listDefs[h][2] && lists[listDefs[h][2]]) || []; f.strict = listDefs[h][1];
+            // A field that can hold more than one of its values, kept as "A, B".
+            if (listDefs[h][3] === true) f.multi = true;
             // The Lookups list this field draws from (Admins can add to it from the form).
             f.lookup = lists[listDefs[h][0]] || !listDefs[h][2] ? listDefs[h][0] : listDefs[h][2];
             // "Wishlist" is only for species, plants and equipment.
@@ -976,7 +991,16 @@ function apiCleanValues_(table, raw, user) {
       }
       if (v !== "" && f.type === "date") v = apiParseDate_(v);
       // List values: the list's spelling; a new value is added for Admins, refused on strict lists otherwise (Lists.gs).
-      if (v !== "" && f.type === "list" && f.options.indexOf(v) === -1) v = apiLookupValueFor_(f, v, user);
+      // A multi field holds several of them, so each part is checked on its own and
+      // the combined string is never offered to the list as a new value.
+      if (v !== "" && f.type === "list" && f.multi) {
+         v = String(v).split(",").map(function (part) { return part.trim(); }).filter(String)
+              .map(function (part) { return f.options.indexOf(part) === -1 ? apiLookupValueFor_(f, part, user) : part; })
+              .filter(function (part, i, all) { return all.indexOf(part) === i; })
+              .join(", ");
+      } else if (v !== "" && f.type === "list" && f.options.indexOf(v) === -1) {
+         v = apiLookupValueFor_(f, v, user);
+      }
       out[name] = v;
    });
    return out;

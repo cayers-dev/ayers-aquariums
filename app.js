@@ -1324,6 +1324,10 @@
   const treatmentsFor = tankId => (state.treatments || []).filter(t => t["Tank ID"] === tankId);
   const dosesFor = id => (state.treatmentDoses || []).filter(d => d["Treatment ID"] === id)
     .sort((a, b) => Number(a["Dose No"]) - Number(b["Dose No"]));
+  // Doses given on their own, with no course behind them.
+  const oneOffDoses = tankId => (state.treatmentDoses || [])
+    .filter(d => !String(d["Treatment ID"] || "").trim() && (!tankId || d["Tank ID"] === tankId))
+    .sort((a, b) => String(b["Given At"] || "").localeCompare(String(a["Given At"] || "")));
   const findTreatment = id => (state.treatments || []).find(t => t["Treatment ID"] === id);
   const trtActive = t => String(t["Status"] || "Active") === "Active";
   const trtMed = t => findRec("medications", t["Product ID"]);
@@ -1336,17 +1340,48 @@
     return (isNaN(n) ? amount : n) + " " + (n === 1 && /[a-z]s$/.test(u) ? u.slice(0, -1) : u);
   };
   const trtDoseText = t => doseText(t["Dose Amount"], t["Dose Unit"]);
+  const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const trtWeekdays = t => String(t["Days Of Week"] || "").split(",").map(x => Number(x.trim())).filter(n => n >= 1 && n <= 7);
+  const weekdayText = t => trtWeekdays(t).map(n => WEEKDAYS[n - 1]).join(", ");
   function trtEveryText(t) {
+    const days = trtWeekdays(t);
+    if (days.length === 7) return "daily";
+    if (days.length) return "on " + weekdayText(t);
     const n = Number(t["Every Days"]) || 1;
     return n === 1 ? "daily" : n === 7 ? "weekly" : "every " + n + " days";
   }
+  // How the course finishes, for the line under its name.
+  function trtEndsText(t) {
+    const ends = String(t["Ends On"] || (t["Total Doses"] === "" || t["Total Doses"] === undefined ? "manual" : "doses"));
+    if (ends === "doses" && t["Total Doses"] !== "") {
+      const given = dosesFor(t["Treatment ID"]).length;
+      return given + " of " + t["Total Doses"] + " doses";
+    }
+    if (ends === "date" && t["End Date"]) return "until " + fmtDate(String(t["End Date"]).slice(0, 10));
+    return "until stopped";
+  }
   // The date the next dose is due, or null when the course isn't running.
+  // The server works this out and sends it; the arithmetic here is the fallback
+  // for a course saved before the server knew about weekdays.
   function nextDue(t) {
     if (!trtActive(t)) return null;
+    if (t.nextDose) return midnight(parseDT(t.nextDose));
+    const days = trtWeekdays(t);
     const doses = dosesFor(t["Treatment ID"]);
-    if (!doses.length) return midnight(parseDT(t["Start Date"]));
+    const start = midnight(parseDT(t["Start Date"]));
+    if (days.length) {
+      // The next of the chosen weekdays, from today or the start, whichever is later.
+      const today = midnight(new Date());
+      let d = new Date(Math.max(today, start || today));
+      for (let i = 0; i < 14; i++) {
+        if (days.indexOf(d.getDay() === 0 ? 7 : d.getDay()) !== -1) return d;
+        d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+      }
+      return null;
+    }
+    if (!doses.length) return start;
     const last = doses.map(d => parseDT(d["Given At"])).filter(Boolean).sort((a, b) => b - a)[0];
-    if (!last) return midnight(parseDT(t["Start Date"]));
+    if (!last) return start;
     const d = midnight(last);
     d.setDate(d.getDate() + (Number(t["Every Days"]) || 1));
     return d;
@@ -1372,7 +1407,7 @@
     const id = t["Treatment ID"];
     const due = trtActive(t) ? dueText(t) : String(t["Status"]);
     const cls = !trtActive(t) ? "" : (isDue(t) ? " due" : "");
-    const bits = [trtDoseText(t) + " " + trtEveryText(t), trtProgress(t), opts.showTank ? tankName(t["Tank ID"]) : "", t["Reason"]].filter(Boolean);
+    const bits = [trtDoseText(t) + " " + trtEveryText(t), trtEndsText(t), opts.showTank ? tankName(t["Tank ID"]) : "", t["Reason"]].filter(Boolean);
     return '<div class="card trt-card' + cls + '">' +
       '<div class="trt-top"><div class="trt-l"><a class="trt-name" href="#/treatment/' + encodeURIComponent(id) + '">' + esc(trtName(t)) + '</a>' +
         '<div class="sub">' + esc(bits.join(" · ")) + '</div></div>' +
@@ -1386,16 +1421,34 @@
       '</div>';
   }
 
+  function oneOffRow(d) {
+    const med = findRec("medications", d["Product ID"]);
+    const when = parseDT(d["Given At"]);
+    return '<div class="list-item"' + (canTreat(d["Tank ID"]) ? ' data-act="edit-dose" data-id="' + esc(d["Dose ID"]) + '"' : "") + '>' +
+      '<div class="body"><div class="title">' + esc(med ? TYPES.medications.title(med) : d["Product ID"]) + '</div>' +
+      '<div class="sub">' + esc([doseText(d["Dose Amount"], d["Dose Unit"]),
+                                 when ? fmtDate(fmtISO(when)) : "",
+                                 personName(d["Given By"])].filter(Boolean).join(" \u00b7 ")) + '</div>' +
+      (d["Notes"] ? '<div class="sub">' + esc(d["Notes"]) + '</div>' : "") + '</div></div>';
+  }
+
   // The Treatments section on a tank's page and on the Maint. screen.
   function treatmentSection(tankId, opts) {
     opts = opts || {};
     const all = treatmentsFor(tankId);
     const active = all.filter(trtActive).sort((a, b) => (daysUntil(nextDue(a)) || 0) - (daysUntil(nextDue(b)) || 0));
     const past = all.filter(t => !trtActive(t));
+    const oneOffs = oneOffDoses(tankId);
     return '<div class="section"><div class="section-head"><h3>Treatments (' + active.length + ')</h3>' +
-      (canTreat(tankId) ? '<button class="btn small primary" data-act="add-treatment" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'Start treatment</button>' : "") + '</div>' +
+      (canTreat(tankId) ? '<button class="btn small" data-act="one-off-dose" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'One-off dose</button>' +
+        '<button class="btn small primary" data-act="add-treatment" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'Start treatment</button>' : "") + '</div>' +
       (active.length ? active.map(t => treatmentCard(t)).join("")
                      : '<div class="card"><div class="empty">No treatments running.</div></div>') +
+      (oneOffs.length ? '<div class="section-head" style="margin-top:12px"><h3>One-off doses (' + oneOffs.length + ')</h3></div>' +
+        '<div class="card list">' + oneOffs.slice(0, state.allOneOffs ? oneOffs.length : 5).map(oneOffRow).join("") + '</div>' +
+        (oneOffs.length > 5 && !state.allOneOffs
+          ? '<div class="actions"><button class="btn small" data-act="all-one-offs">Show all ' + oneOffs.length + '</button></div>' : "")
+        : "") +
       (past.length && opts.showPast
         ? '<label class="check" style="margin-top:8px"><input type="checkbox" data-act="toggle-past-trt"' + (state.showPastTrt ? " checked" : "") + '> Show finished and stopped (' + past.length + ')</label>' +
           (state.showPastTrt ? past.map(t => treatmentCard(t)).join("") : "")
@@ -1414,7 +1467,9 @@
     const tanks = state.data.tanks.filter(t => canEditTank(t["Tank ID"]) && !isRetired(t));
     return {
       title: "Treatments", back: true, keepScroll: true,
-      html: (tanks.length ? '<div class="actions" style="margin:0 0 12px"><button class="btn primary" data-act="add-treatment">' + ICONS.plus + 'Start treatment</button></div>' : "") +
+      html: (tanks.length ? '<div class="actions" style="margin:0 0 12px">' +
+        '<button class="btn primary" data-act="add-treatment">' + ICONS.plus + 'Start treatment</button>' +
+        '<button class="btn" data-act="one-off-dose">' + ICONS.plus + 'One-off dose</button></div>' : "") +
         (all.length ? "" : '<div class="empty">No treatments yet.' + (tanks.length ? " Tap Start treatment to begin one." : "") + '</div>') +
         group("Due now", due) + group("Coming up", later) +
         (past.length ? '<div class="section"><div class="section-head"><h3>Finished and stopped (' + past.length + ')</h3></div>' +
@@ -1488,11 +1543,34 @@
             '<input type="number" step="any" inputmode="decimal" id="f_doseAmount" name="doseAmount" required data-label="Dose" value="' + esc(t ? t["Dose Amount"] : "") + '">' +
             '<select id="f_doseUnit" name="doseUnit" aria-label="Dose unit" required data-label="Dose unit"><option value="">Unit</option>' +
               units.map(u => '<option value="' + esc(u.value) + '"' + (t && t["Dose Unit"] === u.value ? " selected" : "") + '>' + esc(u.label) + '</option>').join("") + '</select></div></div>' +
-          '<div class="field"><label for="f_everyDays">Every (days) <span class="req">*</span></label>' +
-            '<input type="number" step="1" min="1" inputmode="numeric" id="f_everyDays" name="everyDays" required data-label="Every (days)" value="' + esc(t ? t["Every Days"] : "1") + '"></div>' +
+          '<div class="field"><label for="f_everyDays">Every (days)</label>' +
+            '<input type="number" step="1" min="1" inputmode="numeric" id="f_everyDays" name="everyDays" data-label="Every (days)" value="' + esc(t && t["Every Days"] !== "" ? t["Every Days"] : "1") + '"></div>' +
         '</div>' +
-        '<div class="field"><label for="f_totalDoses">Number of doses <span class="opt">blank = ongoing</span></label>' +
+        // Either a gap in days or set weekdays — picking one switches the other off.
+        '<div class="field"><label>How often</label>' +
+          '<div class="segmented" role="radiogroup">' +
+            ['days', 'weekdays'].map(k =>
+              '<label class="seg"><input type="radio" name="schedule" value="' + k + '"' +
+                ((t && trtWeekdays(t).length ? "weekdays" : "days") === k ? " checked" : "") + '>' +
+                '<span>' + (k === "days" ? "Every N days" : "Days of the week") + '</span></label>').join("") +
+          '</div></div>' +
+        '<div class="field" id="weekday-pick"><label>Days <span class="req">*</span></label>' +
+          '<div class="day-row">' + WEEKDAYS.map((d, i) =>
+            '<label class="day"><input type="checkbox" name="dow" value="' + (i + 1) + '"' +
+              (t && trtWeekdays(t).indexOf(i + 1) !== -1 ? " checked" : "") + '><span>' + d + '</span></label>').join("") +
+          '</div></div>' +
+        // How it finishes: a number of doses, a date, or when he stops it.
+        '<div class="field"><label>Finishes</label>' +
+          '<div class="segmented" role="radiogroup">' +
+            [['doses', 'After N doses'], ['date', 'On a date'], ['manual', 'When I stop it']].map(k =>
+              '<label class="seg"><input type="radio" name="endsOn" value="' + k[0] + '"' +
+                ((t ? String(t["Ends On"] || (t["Total Doses"] === "" ? "manual" : "doses")) : "doses") === k[0] ? " checked" : "") + '>' +
+                '<span>' + k[1] + '</span></label>').join("") +
+          '</div></div>' +
+        '<div class="field" id="ends-doses"><label for="f_totalDoses">Number of doses <span class="req">*</span></label>' +
           '<input type="number" step="1" min="1" inputmode="numeric" id="f_totalDoses" name="totalDoses" value="' + esc(t ? t["Total Doses"] : "") + '" placeholder="e.g. 5"></div>' +
+        '<div class="field" id="ends-date">' +
+          fieldHtml({ name: "endDate", label: "Finishes on", type: "date" }, t && t["End Date"] ? String(t["End Date"]).slice(0, 10) : "") + '</div>' +
         fieldHtml({ name: "startDate", label: "Start date", type: "date", required: true }, t ? String(t["Start Date"]).slice(0, 10) : today()) +
         fieldHtml({ name: "reason", label: "Reason / what you’re treating" }, t ? t["Reason"] : "") +
         fieldHtml({ name: "waterChange", label: "Water change between doses" }, t ? t["Water Change"] : "") +
@@ -1513,11 +1591,40 @@
         const pick = $("input[name=productId]", form);
         if (pick) pick.addEventListener("change", e => showHint(e.target.value));
         showHint(t ? t["Product ID"] : "");
+
+        // Only the inputs that belong to the chosen schedule and ending are shown,
+        // and a hidden required input would block the form, so they are disabled too.
+        const sync = () => {
+          const sched = ($("input[name=schedule]:checked", form) || {}).value || "days";
+          const ends = ($("input[name=endsOn]:checked", form) || {}).value || "doses";
+          const show = (sel, on) => {
+            const el = $(sel, form);
+            if (!el) return;
+            el.hidden = !on;
+            $$("input", el).forEach(i => { i.disabled = !on; });
+          };
+          show("#weekday-pick", sched === "weekdays");
+          const every = $("#f_everyDays", form);
+          if (every) { every.closest(".field").hidden = sched !== "days"; every.disabled = sched !== "days"; every.required = sched === "days"; }
+          show("#ends-doses", ends === "doses");
+          show("#ends-date", ends === "date");
+          const total = $("#f_totalDoses", form);
+          if (total) total.required = ends === "doses";
+          const end = $("[name=endDate]", form);
+          if (end) end.required = ends === "date";
+        };
+        $$("input[name=schedule], input[name=endsOn]", form).forEach(r => r.addEventListener("change", sync));
+        sync();
       },
-      onSubmit: vals => {
+      onSubmit: (vals, form) => {
+        const sched = vals.schedule || "days";
+        const dow = $$("input[name=dow]:checked", form).map(x => x.value);
+        if (sched === "weekdays" && !dow.length) throw new Error("Pick at least one day of the week.");
         const payload = { tankId: t ? t["Tank ID"] : vals.tankId, productId: t ? t["Product ID"] : vals.productId,
-                          reason: vals.reason, doseAmount: vals.doseAmount, doseUnit: vals.doseUnit, everyDays: vals.everyDays,
-                          totalDoses: vals.totalDoses, startDate: vals.startDate, waterChange: vals.waterChange,
+                          reason: vals.reason, doseAmount: vals.doseAmount, doseUnit: vals.doseUnit,
+                          schedule: sched, everyDays: vals.everyDays, daysOfWeek: dow.join(","),
+                          endsOn: vals.endsOn || "doses", totalDoses: vals.totalDoses, endDate: vals.endDate,
+                          startDate: vals.startDate, waterChange: vals.waterChange,
                           removeCarbon: !!vals.removeCarbon, notes: vals.notes };
         if (!t && !payload.productId) throw new Error("Choose a medication or supplement.");
         return t ? write("updateTreatment", Object.assign({ id: id }, payload), "Treatment saved")
@@ -1544,6 +1651,67 @@
         fieldHtml({ name: "notes", label: "Notes", type: "longtext" }, ""),
       onSubmit: vals => write("logDose", { treatmentId: id, givenAt: vals.givenAt, doseAmount: vals.doseAmount, notes: vals.notes },
                               res => res && res.finished ? "Last dose logged · treatment complete" : "Dose logged")
+    });
+  }
+
+  // A dose with no course behind it. Same Treatment Doses tab, no Treatment ID:
+  // the point is that you don't have to set a course up to record one dose.
+  function oneOffDoseForm(tankId, productId) {
+    const tanks = state.data.tanks.filter(x => canEditTank(x["Tank ID"]) && !isRetired(x));
+    if (!tanks.length) { toast("You don\u2019t have any tanks you can treat.", true); return; }
+    const tank = tankId && tanks.some(x => x["Tank ID"] === tankId) ? tankId : tanks[0]["Tank ID"];
+    const meds = state.data.medications.filter(m => !isRetired(m))
+      .sort((a, b) => String(TYPES.medications.title(a)).localeCompare(String(TYPES.medications.title(b))))
+      .map(m => ({ value: m["Product ID"], label: TYPES.medications.title(m),
+                   sub: [m["Product ID"], m["Product Type"], m["Standard Dose"]].filter(Boolean).join(" \u00b7 ") }));
+    if (!meds.length) { toast("No medications or supplements on file yet.", true); return; }
+    const units = alpha(state.doseUnits || []).map(u => ({ value: u, label: u }));
+    const med = productId ? findRec("medications", productId) : null;
+    openSheet({
+      title: "Log a one-off dose",
+      submitLabel: "Log dose",
+      body:
+        '<div class="field"><label for="f_tankId">Tank <span class="req">*</span></label><select id="f_tankId" name="tankId" required>' +
+          tanks.map(x => '<option value="' + esc(x["Tank ID"]) + '"' + (x["Tank ID"] === tank ? " selected" : "") + '>' + esc(x["Tank Name"]) + '</option>').join("") + '</select></div>' +
+        (med ? '<p class="meta">' + esc(TYPES.medications.title(med) + " \u00b7 " + productId) + '</p>' +
+               '<input type="hidden" name="productId" value="' + esc(productId) + '">'
+             : comboHtml({ name: "productId", label: "Medication", required: true, noThumbs: true,
+                           placeholder: "Choose a medication or supplement" }, meds)) +
+        '<div class="trt-dose-hint hint"></div>' +
+        '<div class="field"><label for="f_doseAmount">Dose <span class="req">*</span></label><div class="size-row">' +
+          '<input type="number" step="any" inputmode="decimal" id="f_doseAmount" name="doseAmount" required data-label="Dose" value="">' +
+          '<select id="f_doseUnit" name="doseUnit" aria-label="Dose unit" required data-label="Dose unit"><option value="">Unit</option>' +
+            units.map(u => '<option value="' + esc(u.value) + '">' + esc(u.label) + '</option>').join("") + '</select></div></div>' +
+        '<div class="field"><label for="f_givenAt">Given at <span class="req">*</span></label>' +
+          '<input type="datetime-local" id="f_givenAt" name="givenAt" required data-label="Given at" value="' + esc(nowLocal()) + '"></div>' +
+        fieldHtml({ name: "notes", label: "Notes", type: "longtext" }, ""),
+      onReady: form => {
+        $$("[data-combo]", form).forEach(wireCombo);
+        const hint = $(".trt-dose-hint", form);
+        // The label's own dose, so the amount doesn't have to be looked up.
+        const showHint = pid => {
+          const m = findRec("medications", pid);
+          const bits = m ? [m["Standard Dose"] ? "Label dose: " + m["Standard Dose"] : "",
+                            m["Water Change Requirements"] ? "Water change: " + m["Water Change Requirements"] : ""].filter(Boolean) : [];
+          hint.textContent = bits.join(" \u00b7 ");
+          hint.hidden = !bits.length;
+          const amount = $("#f_doseAmount", form), unit = $("#f_doseUnit", form);
+          const label = String(m && m["Standard Dose"] || "");
+          const num = label.match(/[\d.]+/);
+          if (num && amount && !amount.value) amount.value = num[0];
+          if (unit && !unit.value) {
+            const hit = units.find(u => new RegExp("\\b" + u.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(label));
+            if (hit) unit.value = hit.value;
+          }
+        };
+        const pick = $("input[name=productId]", form);
+        if (pick) pick.addEventListener("change", e => showHint(e.target.value));
+        showHint(productId || "");
+      },
+      onSubmit: vals => write("logOneOffDose", {
+        tankId: vals.tankId, productId: vals.productId, doseAmount: vals.doseAmount,
+        doseUnit: vals.doseUnit, givenAt: vals.givenAt, notes: vals.notes
+      }, "Dose logged")
     });
   }
 
@@ -2346,6 +2514,11 @@
     } else if (canEditItem(type, r)) {
       acts.push('<button class="btn" data-act="edit-record" data-type="' + type + '" data-id="' + esc(id) + '">Edit details</button>');
     }
+    // Dosing a medication straight from its own page, without setting a course up.
+    if (type === "medications" && !isRetired(r) && state.hasTreatments &&
+        state.data.tanks.some(x => canEditTank(x["Tank ID"]) && !isRetired(x))) {
+      acts.push('<button class="btn" data-act="one-off-dose" data-product="' + esc(id) + '">' + ICONS.plus + 'Log a dose</button>');
+    }
     // Another one of something already on the list: the wish opens with this record chosen.
     if (WISH_TYPES.indexOf(type) !== -1 && !openWishes.length && !isWishItem(r) && !isRetired(r) &&
         can("wishlist") && (can("allTanks") || wishTanksAllowed().length > 0)) {
@@ -2437,7 +2610,16 @@
     opts = opts || {};
     const id = "f_" + f.name.replace(/\W+/g, "_");
     const v = value === undefined || value === null ? "" : value;
-    if (adminListField(f, f.readOnly || opts.readOnly)) {
+    const ro0 = f.readOnly || opts.readOnly;
+    // A field that holds several of its values at once, stored as "A, B".
+    if (f.type === "list" && f.multi && !ro0) {
+      const items = (f.options || []).map(o => ({ value: o, label: o }));
+      return comboHtml({ name: f.name, label: f.label || f.name, mode: "multi", required: f.required, noThumbs: true,
+                         value: String(v).split(",").map(x => x.trim()).filter(Boolean).join(","),
+                         placeholder: "Tap to choose",
+                         newRecord: can("manageLists") ? "" : "" }, items);
+    }
+    if (adminListField(f, ro0)) {
       const items = (f.options || []).map(o => ({ value: o, label: o }));
       return comboHtml({ name: f.name, label: f.label || f.name, mode: "free", required: f.required, noThumbs: true, value: String(v),
                          placeholder: "Choose or type a new value", newLabel: "will be added to the " + f.lookup + " list" }, items);
@@ -5743,6 +5925,8 @@
       case "add-treatment": treatmentForm(d.tank || "", ""); break;
       case "edit-treatment": treatmentForm("", d.id); break;
       case "log-dose": logDoseForm(d.id); break;
+      case "one-off-dose": oneOffDoseForm(d.tank || "", d.product || ""); break;
+      case "all-one-offs": state.allOneOffs = true; render(); break;
       case "edit-dose": editDoseForm(d.id); break;
       case "delete-treatment": deleteTreatmentForm(d.id); break;
       case "trt-status": write("setTreatmentStatus", { id: d.id, status: d.status }, d.status === "Active" ? "Treatment started again" : "Treatment stopped"); break;
@@ -5875,7 +6059,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "71";
+  const APP_VERSION = "72";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });

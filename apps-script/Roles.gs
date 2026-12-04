@@ -31,7 +31,9 @@ const ROLE_CONFIG = {
    ],
    // Exactly what the app did before the tab existed.
    defaults: {
-      Editor: ["receipts", "prices", "useAi", "wishlist", "logTests", "workInTanks"],
+      Editor: ["manageLists", "photos", "receipts", "prices", "useAi", "wishlist", "logTests", "workInTanks"],
+      // Enters records and picks from the lists, but can't extend them.
+      "Data Entry": ["addRecords", "editRecords", "photos", "receipts", "logTests", "workInTanks"],
       Viewer: ["logTests"]
    }
 };

@@ -12,12 +12,19 @@
 const TRT_CONFIG = {
    sheetName: "Treatments",
    prefix: "TRT-",
-   headers: ["Treatment ID", "Tank ID", "Product ID", "Reason", "Dose Amount", "Dose Unit", "Every Days", "Total Doses",
+   headers: ["Treatment ID", "Tank ID", "Product ID", "Reason", "Dose Amount", "Dose Unit", "Every Days", "Days Of Week",
+             "Ends On", "Total Doses", "End Date",
              "Start Date", "Water Change", "Remove Carbon", "Notes", "Status", "Started By", "Started At", "Ended At"],
    dosesSheetName: "Treatment Doses",
    dosePrefix: "TD-",
    doseHeaders: ["Dose ID", "Treatment ID", "Tank ID", "Product ID", "Dose No", "Dose Amount", "Dose Unit", "Given At", "Given By", "Notes"],
    statuses: ["Active", "Completed", "Stopped"],
+   // A course runs either every N days or on chosen weekdays, never both.
+   schedules: ["days", "weekdays"],
+   // Mon=1 … Sun=7, stored as "1,3,5" so the sheet stays readable.
+   weekdayNames: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+   // How a course finishes.
+   endsOn: ["doses", "date", "manual"],
    unitList: "Dose Unit",
    stockList: "Stock Status"
 };
@@ -36,8 +43,18 @@ const apiReadTreatmentDoses_ = () => apiReadPriceTab_(TRT_CONFIG.dosesSheetName,
 function apiTreatmentsBootstrap_(lists) {
    const strip = r => { const o = Object.assign({}, r); delete o._row; return o; };
    lists = lists || apiReadLists_(apiSs_());
-   return { treatments: apiReadTreatments_().map(strip), treatmentDoses: apiReadTreatmentDoses_().map(strip),
-            doseUnits: lists[TRT_CONFIG.unitList] || [], stockOptions: lists[TRT_CONFIG.stockList] || [] };
+   const doses = apiReadTreatmentDoses_();
+   const counts = {};
+   doses.forEach(function (d) { const t = String(d["Treatment ID"] || ""); if (t) counts[t] = (counts[t] || 0) + 1; });
+   const treatments = apiReadTreatments_().map(function (r) {
+      const o = strip(r);
+      o.nextDose = apiNextDoseDate_(r, counts[r["Treatment ID"]] || 0);
+      o.how = apiTreatmentHow_(r);
+      return o;
+   });
+   return { treatments: treatments, treatmentDoses: doses.map(strip),
+            doseUnits: lists[TRT_CONFIG.unitList] || [], stockOptions: lists[TRT_CONFIG.stockList] || [],
+            weekdayNames: TRT_CONFIG.weekdayNames };
 }
 
 function apiRequireTankEdit_(user, tankId) {
@@ -53,23 +70,131 @@ function apiCleanTreatment_(raw, user) {
    if (num(raw.doseAmount) === "" || isNaN(amount) || amount <= 0) throw apiError_("INVALID", "Enter the dose as a number above 0, like 5.");
    const unit = String(raw.doseUnit || "").replace(/\s+/g, " ").trim();
    if (!unit) throw apiError_("INVALID", "Choose or type a dose unit, like mL.");
-   const every = Number(num(raw.everyDays));
-   if (num(raw.everyDays) === "" || isNaN(every) || every < 1) throw apiError_("INVALID", "Enter how often as a whole number of days, like 2.");
-   const total = num(raw.totalDoses) === "" ? "" : Number(num(raw.totalDoses));
-   if (total !== "" && (isNaN(total) || total < 1)) throw apiError_("INVALID", "Leave the number of doses blank for an ongoing treatment, or enter 1 or more.");
+   // Either every N days or on chosen weekdays. "days" stays the default so a
+   // request written before weekdays existed still means what it did.
+   const schedule = TRT_CONFIG.schedules.indexOf(String(raw.schedule || "days")) !== -1 ? String(raw.schedule || "days") : "days";
+   let every = "", weekdays = "";
+   if (schedule === "weekdays") {
+      weekdays = apiCleanWeekdays_(raw.daysOfWeek);
+      if (!weekdays) throw apiError_("INVALID", "Pick at least one day of the week.");
+   } else {
+      every = Number(num(raw.everyDays));
+      if (num(raw.everyDays) === "" || isNaN(every) || every < 1) throw apiError_("INVALID", "Enter how often as a whole number of days, like 2.");
+      every = Math.round(every);
+   }
+
+   // How it finishes: after a number of doses, on a date, or when he stops it.
+   const endsOn = TRT_CONFIG.endsOn.indexOf(String(raw.endsOn || "")) !== -1 ? String(raw.endsOn)
+                : (num(raw.totalDoses) === "" ? "manual" : "doses");
+   let total = "", endDate = "";
+   if (endsOn === "doses") {
+      total = Number(num(raw.totalDoses));
+      if (num(raw.totalDoses) === "" || isNaN(total) || total < 1) throw apiError_("INVALID", "Enter how many doses, or choose another way for it to finish.");
+      total = Math.round(total);
+   } else if (endsOn === "date") {
+      if (!raw.endDate) throw apiError_("INVALID", "Enter the date the course finishes.");
+      endDate = apiParseDate_(String(raw.endDate).slice(0, 10));
+   }
    if (!raw.startDate) throw apiError_("INVALID", "Enter the start date.");
+   if (endDate && endDate < apiParseDate_(String(raw.startDate).slice(0, 10))) {
+      throw apiError_("INVALID", "The finish date is before the start date.");
+   }
    return {
       "Product ID": String(raw.productId || "").trim(),
       "Reason": String(raw.reason || "").replace(/\s+/g, " ").trim(),
       "Dose Amount": Math.round(amount * 1000) / 1000,
       "Dose Unit": apiTreatmentUnit_(unit, user),
-      "Every Days": Math.round(every),
-      "Total Doses": total === "" ? "" : Math.round(total),
+      "Every Days": every,
+      "Days Of Week": weekdays,
+      "Ends On": endsOn,
+      "Total Doses": total,
+      "End Date": endDate,
       "Start Date": apiParseDate_(String(raw.startDate).slice(0, 10)),
       "Water Change": String(raw.waterChange || "").replace(/\s+/g, " ").trim(),
       "Remove Carbon": raw.removeCarbon === true || String(raw.removeCarbon).toUpperCase() === "TRUE",
       "Notes": String(raw.notes || "").trim()
    };
+}
+
+// "1,3,5" from whatever the app sent: a list, a comma string, or day names.
+// Mon=1 … Sun=7, sorted, no repeats.
+function apiCleanWeekdays_(raw) {
+   const names = TRT_CONFIG.weekdayNames;
+   const parts = Array.isArray(raw) ? raw : String(raw === undefined || raw === null ? "" : raw).split(",");
+   const seen = {};
+   parts.forEach(function (p) {
+      const v = String(p).trim();
+      if (!v) return;
+      let n = Number(v);
+      if (!n || isNaN(n)) {
+         const i = names.map(function (x) { return x.toLowerCase(); }).indexOf(v.slice(0, 3).toLowerCase());
+         n = i === -1 ? 0 : i + 1;
+      }
+      if (n >= 1 && n <= 7) seen[n] = true;
+   });
+   return Object.keys(seen).map(Number).sort(function (a, b) { return a - b; }).join(",");
+}
+
+// "Mon, Wed, Fri" for a stored "1,3,5".
+function apiWeekdayLabel_(stored) {
+   const names = TRT_CONFIG.weekdayNames;
+   return String(stored || "").split(",").filter(String)
+      .map(function (n) { return names[Number(n) - 1] || ""; }).filter(String).join(", ");
+}
+
+// When the next dose is due, or "" when the course has no more to give.
+// `after` is the last dose given, or the start date for a course not yet begun.
+function apiNextDoseDate_(rec, doseCount, today) {
+   if (String(rec["Status"]) !== "Active") return "";
+   const start = rec["Start Date"] instanceof Date ? rec["Start Date"] : new Date(rec["Start Date"]);
+   if (isNaN(start.getTime())) return "";
+   const ends = String(rec["Ends On"] || (rec["Total Doses"] === "" ? "manual" : "doses"));
+   if (ends === "doses" && rec["Total Doses"] !== "" && doseCount >= Number(rec["Total Doses"])) return "";
+   const now = today || new Date();
+   const midnight = function (d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
+   let next;
+   if (String(rec["Days Of Week"] || "").trim()) {
+      // Mon=1 … Sun=7, which is getDay() with Sunday moved to the end.
+      const want = {};
+      String(rec["Days Of Week"]).split(",").forEach(function (n) { want[Number(n)] = true; });
+      let d = midnight(now < start ? start : now);
+      for (var i = 0; i < 14; i++) {
+         const dow = d.getDay() === 0 ? 7 : d.getDay();
+         if (want[dow]) { next = d; break; }
+         d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+      }
+   } else {
+      const every = Number(rec["Every Days"]) || 1;
+      let d = midnight(start);
+      const from = midnight(now);
+      // Step forward from the start in whole intervals until it reaches today.
+      while (d < from) d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + every);
+      next = d;
+   }
+   if (!next) return "";
+   if (ends === "date" && rec["End Date"]) {
+      const end = rec["End Date"] instanceof Date ? rec["End Date"] : new Date(rec["End Date"]);
+      if (!isNaN(end.getTime()) && next > end) return "";
+   }
+   return Utilities.formatDate(next, apiSs_().getSpreadsheetTimeZone(), "yyyy-MM-dd");
+}
+
+// "5 mL every 2 day(s) × 6" or "5 mL on Mon, Wed, Fri until stopped".
+function apiTreatmentHow_(v) {
+   const when = String(v["Days Of Week"] || "").trim()
+      ? "on " + apiWeekdayLabel_(v["Days Of Week"])
+      : "every " + v["Every Days"] + " day(s)";
+   const ends = String(v["Ends On"] || (v["Total Doses"] === "" ? "manual" : "doses"));
+   const until = ends === "doses" ? " × " + v["Total Doses"]
+               : ends === "date" ? " until " + apiDateText_(v["End Date"])
+               : " until stopped";
+   return v["Dose Amount"] + " " + v["Dose Unit"] + " " + when + until;
+}
+
+function apiDateText_(d) {
+   if (!d) return "";
+   const date = d instanceof Date ? d : new Date(d);
+   return isNaN(date.getTime()) ? String(d) : Utilities.formatDate(date, apiSs_().getSpreadsheetTimeZone(), "yyyy-MM-dd");
 }
 
 // The dose unit as spelled on the Dose Unit list; an Admin's new unit is added to it.
@@ -93,9 +218,7 @@ function apiAddTreatment_(req, user) {
    const row = Object.assign({ "Treatment ID": id, "Tank ID": req.tankId }, values,
                              { "Status": "Active", "Started By": apiWho_(user), "Started At": new Date(), "Ended At": "" });
    apiAppendRow_(sheet, row);
-   apiLog_(user, "Add", TRT_CONFIG.sheetName, id, req.tankId + " / " + values["Product ID"] + " · " +
-           values["Dose Amount"] + " " + values["Dose Unit"] + " every " + values["Every Days"] + " day(s)" +
-           (values["Total Doses"] === "" ? " (ongoing)" : " × " + values["Total Doses"]));
+   apiLog_(user, "Add", TRT_CONFIG.sheetName, id, req.tankId + " / " + values["Product ID"] + " · " + apiTreatmentHow_(values));
    return { added: id };
 }
 
@@ -136,6 +259,33 @@ function apiDeleteTreatment_(req, user) {
    return { deleted: rec["Treatment ID"], doses: doses };
 }
 
+// A dose given on its own, with no course behind it — "I dosed Prime today".
+// The row goes on the same Treatment Doses tab with Treatment ID left blank,
+// so one-off doses sit in the same history as course doses without inventing
+// a course that was never really run.
+// req: { tankId, productId, doseAmount, doseUnit, givenAt?, notes? }
+function apiLogOneOffDose_(req, user) {
+   const tankId = String(req.tankId || "").trim();
+   apiRequireTankEdit_(user, tankId);
+   const productId = String(req.productId || "").trim();
+   const med = apiFindById_("medications", productId);
+   if (!med) throw apiError_("INVALID", "Choose a medication or supplement.");
+   const amount = String(req.doseAmount === undefined ? "" : req.doseAmount).replace(/[,\s]/g, "");
+   if (amount === "" || isNaN(Number(amount)) || Number(amount) <= 0) throw apiError_("INVALID", "Enter the dose as a number above 0, like 5.");
+   const unit = String(req.doseUnit || "").replace(/\s+/g, " ").trim();
+   if (!unit) throw apiError_("INVALID", "Choose or type a dose unit, like mL.");
+   const given = req.givenAt ? apiParseDateTime_(req.givenAt) : new Date();
+   const id = apiNextPriceId_(apiReadTreatmentDoses_(), "Dose ID", TRT_CONFIG.dosePrefix);
+   apiAppendRow_(apiTreatmentDosesSheet_(), {
+      "Dose ID": id, "Treatment ID": "", "Tank ID": tankId, "Product ID": productId,
+      "Dose No": "", "Dose Amount": Number(amount), "Dose Unit": apiTreatmentUnit_(unit, user),
+      "Given At": given, "Given By": apiWho_(user), "Notes": String(req.notes || "").trim()
+   });
+   apiLog_(user, "Log dose", TRT_CONFIG.dosesSheetName, id,
+           tankId + " / " + productId + " \u00b7 one-off \u00b7 " + amount + " " + unit);
+   return { doseId: id, oneOff: true };
+}
+
 // req: { treatmentId, givenAt, doseAmount?, doseUnit?, notes? }
 function apiLogDose_(req, user) {
    const rec = apiReadTreatments_().find(r => r["Treatment ID"] === req.treatmentId);
@@ -154,11 +304,15 @@ function apiLogDose_(req, user) {
       "Given At": given, "Given By": apiWho_(user), "Notes": String(req.notes || "").trim()
    });
    apiLog_(user, "Log dose", TRT_CONFIG.dosesSheetName, id, rec["Treatment ID"] + " · dose " + no + " · " + amount + " " + rec["Dose Unit"]);
-   // The last dose of a course with a set number finishes it.
+   // A course finishes when its last dose is given, or when its end date has passed.
    let finished = false;
-   if (rec["Total Doses"] !== "" && no >= Number(rec["Total Doses"])) {
+   const ends = String(rec["Ends On"] || (rec["Total Doses"] === "" ? "manual" : "doses"));
+   let why = "";
+   if (ends === "doses" && rec["Total Doses"] !== "" && no >= Number(rec["Total Doses"])) why = "last dose given";
+   else if (ends === "date" && !apiNextDoseDate_(rec, no)) why = "past its finish date";
+   if (why) {
       apiWriteChanges_(apiTreatmentsSheet_(), rec._row, rec, { "Status": "Completed", "Ended At": new Date() });
-      apiLog_(user, "Edit", TRT_CONFIG.sheetName, rec["Treatment ID"], "Status: Active → Completed (last dose given)");
+      apiLog_(user, "Edit", TRT_CONFIG.sheetName, rec["Treatment ID"], "Status: Active → Completed (" + why + ")");
       finished = true;
    }
    return { doseId: id, doseNo: no, finished: finished };

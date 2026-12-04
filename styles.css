@@ -221,6 +221,26 @@ img.tank-banner-img.drive-img:not([src]) { min-height: 132px; }
   border-radius: 999px; font-weight: 600; font-size: 14px; cursor: pointer;
 }
 .segmented button.on { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
+/* Pick-one pills built from radios, so they work inside a form. */
+.segmented .seg { flex: none; cursor: pointer; }
+.segmented .seg input { position: absolute; opacity: 0; pointer-events: none; }
+.segmented .seg span {
+  display: block; border: 1px solid var(--border); background: var(--surface);
+  padding: 7px 12px; border-radius: 999px; font-weight: 600; font-size: 14px; white-space: nowrap;
+}
+.segmented .seg input:checked + span { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
+.segmented .seg input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
+/* Mon–Sun, each one on or off. */
+.day-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.day { cursor: pointer; }
+.day input { position: absolute; opacity: 0; pointer-events: none; }
+.day span {
+  display: grid; place-items: center; min-width: 44px; padding: 8px 6px;
+  border: 1px solid var(--border); background: var(--surface);
+  border-radius: 10px; font-weight: 600; font-size: 14px;
+}
+.day input:checked + span { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
+.day input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
 .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 2px; color: var(--muted); font-size: 14px; }
 
 /* ---------- Sheet (forms & dialogs) ---------- */
