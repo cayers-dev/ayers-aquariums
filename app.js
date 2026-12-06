@@ -1584,10 +1584,15 @@
       onReady: form => {
         $$("[data-combo]", form).forEach(wireCombo);
         const hint = $(".trt-dose-hint", form);
+        const tankSel = $("#f_tankId", form);
+        const curTank = () => (tankSel && tankSel.value) || tank;
         const showHint = pid => {
           const m = findRec("medications", pid);
           const bits = m ? [m["Standard Dose"] ? "Label dose: " + m["Standard Dose"] : "", m["Frequency / Duration"] ? "Label says: " + m["Frequency / Duration"] : "",
                             m["Remove Carbon / Chemical Media"] ? "Carbon: " + m["Remove Carbon / Chemical Media"] : ""].filter(Boolean) : [];
+          // An existing course keeps the dose it was set up with; only a new one is filled in.
+          const s = t ? null : applyDoseSuggestion(form, m, curTank(), null, units);
+          if (s) bits.push(s.amount !== null ? "For this tank: " + s.working : s.working);
           hint.textContent = bits.join(" · ");
           hint.hidden = !bits.length;
           const carbon = $("[name=removeCarbon]", form);
@@ -1595,6 +1600,12 @@
         };
         const pick = $("input[name=productId]", form);
         if (pick) pick.addEventListener("change", e => showHint(e.target.value));
+        // A different tank means a different volume, so the dose is worked out again.
+        if (tankSel && !t) tankSel.addEventListener("change", () => {
+          const amt = $("#f_doseAmount", form);
+          if (amt) amt.value = "";
+          showHint((pick && pick.value) || "");
+        });
         showHint(t ? t["Product ID"] : "");
 
         // Only the inputs that belong to the chosen schedule and ending are shown,
@@ -1696,26 +1707,27 @@
       onReady: form => {
         $$("[data-combo]", form).forEach(wireCombo);
         const hint = $(".trt-dose-hint", form);
+        const tankSel = $("#f_tankId", form);
+        const curTank = () => (tankSel && tankSel.value) || tank;
         // The label's own dose, so the amount doesn't have to be looked up.
         const showHint = pid => {
           const m = findRec("medications", pid);
           const bits = m ? [m["Standard Dose"] ? "Label dose: " + m["Standard Dose"] : "",
                             m["Water Change Requirements"] ? "Water change: " + m["Water Change Requirements"] : ""].filter(Boolean) : [];
-          hint.textContent = bits.join(" \u00b7 ");
+          // The label rate worked out for the chosen tank's real water volume.
+          const s = applyDoseSuggestion(form, m, curTank(), null, units);
+          if (s) bits.push(s.amount !== null ? "For this tank: " + s.working : s.working);
+          hint.textContent = bits.join(" · ");
           hint.hidden = !bits.length;
-          const amount = $("#f_doseAmount", form), unit = $("#f_doseUnit", form);
-          const label = String(m && m["Standard Dose"] || "");
-          const num = label.match(/[\d.]+/);
-          if (num && amount && !amount.value) amount.value = num[0];
-          if (unit && !unit.value) {
-            // A label reading "1 packet per 10 gal" should still find the "packets" unit.
-            const stem = w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/s$/i, "");
-            const hit = units.find(u => new RegExp("\\b" + stem(u.value) + "s?\\b", "i").test(label));
-            if (hit) unit.value = hit.value;
-          }
         };
         const pick = $("input[name=productId]", form);
         if (pick) pick.addEventListener("change", e => showHint(e.target.value));
+        // A different tank means a different volume, so the dose is worked out again.
+        if (tankSel) tankSel.addEventListener("change", () => {
+          const amt = $("#f_doseAmount", form);
+          if (amt) amt.value = "";
+          showHint((pick && pick.value) || productId || "");
+        });
         showHint(productId || "");
       },
       onSubmit: vals => write("logOneOffDose", {
@@ -5584,6 +5596,82 @@
 
   // The number the water change and dosing maths use.
   const tankVolume = (id, when) => tankVolumeOn(id, when).gallons;
+
+  // ------------------------------------------------------------------
+  // Dose rates
+  // A label reads "5 mL per 10 gal". The dose for a tank is that rate times
+  // the water the tank actually holds, so a 72 gal tank needs 36 mL, not 5.
+  // ------------------------------------------------------------------
+
+  // Pulls a rate out of label text. Parentheticals are dropped first, so
+  // "1 tsp (5 mL) per 10 gal" reads as 1 tsp, not 5 mL.
+  function parseDoseLabel(label, productType) {
+    const t = String(label || "").replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+    const m = t.match(/^([\d.]+)\s*(.*?)\s+per\s+([\d.]+)\s*gal/i) ||
+              t.match(/^([\d.]+)\s*(.*?)\s+treats up to\s+([\d.]+)\s*gal/i);
+    if (!m) return null;
+    const amount = Number(m[1]), per = Number(m[3]);
+    if (!amount || !per) return null;
+    return { amount: amount, unit: m[2].trim(), per: per, basis: doseBasis(label, productType) };
+  }
+
+  // Some products are dosed against the water you ADD, not the tank: a
+  // dechlorinator on a 23 gal change is 23 gal of dosing, whatever the tank holds.
+  // Multiplying those by tank volume would overdose badly, so they are kept apart.
+  // Most labels say so outright; conditioners and remineralizers often don't,
+  // because treating the new water is the only thing they are ever used for.
+  function doseBasis(label, productType) {
+    if (/new water|water (being |you |to be )?(chang|add|replac)/i.test(String(label || ""))) return "Water change volume";
+    if (/conditioner|remineral|^mineral|dechlor/i.test(String(productType || ""))) return "Water change volume";
+    return "Tank volume";
+  }
+
+  // The product's rate: the explicit fields when they are filled in, otherwise
+  // read off the label text so a product nobody has filled in still works.
+  function doseRate(med) {
+    if (!med) return null;
+    const amount = num(med["Dose Rate Amount"]), per = num(med["Dose Rate Per Gallons"]);
+    if (amount !== null && per) {
+      return { amount: amount, unit: String(med["Dose Rate Unit"] || "").trim(), per: per,
+               basis: String(med["Dose Rate Basis"] || "").trim() || doseBasis(med["Standard Dose"], med["Product Type"]) };
+    }
+    return parseDoseLabel(med["Standard Dose"], med["Product Type"]);
+  }
+
+  // What to dose this tank, with the working shown so the number can be checked.
+  // Returns null when there is no rate, and amount null when the rate is per
+  // water changed rather than per tank.
+  function suggestedDose(med, tankId, when) {
+    const r = doseRate(med);
+    if (!r) return null;
+    if (r.basis === "Water change volume") {
+      return { amount: null, unit: r.unit, basis: r.basis,
+               working: r.amount + " " + r.unit + " per " + r.per + " gal of water changed — not the tank's volume" };
+    }
+    const v = tankVolumeOn(tankId, when);
+    if (!v.gallons) return { amount: null, unit: r.unit, basis: r.basis,
+                             working: r.amount + " " + r.unit + " per " + r.per + " gal — this tank has no volume set" };
+    const amount = Math.round(r.amount * v.gallons / r.per * 100) / 100;
+    return { amount: amount, unit: r.unit, basis: r.basis,
+             working: r.amount + " " + r.unit + " per " + r.per + " gal × " + fmtNum(v.gallons) + " gal" +
+                      (v.source === "rated" ? " rated" : "") + " = " + fmtNum(amount) + " " + r.unit };
+  }
+
+  // Fills the dose boxes from the rate, leaving anything already typed alone.
+  // The figure is a starting point: it is an ordinary input the person types over.
+  function applyDoseSuggestion(form, med, tankId, when, units) {
+    const amount = $("#f_doseAmount", form), unit = $("#f_doseUnit", form);
+    const s = med ? suggestedDose(med, tankId, when) : null;
+    if (!s) return null;
+    if (amount && !amount.value && s.amount !== null) amount.value = String(s.amount);
+    if (unit && !unit.value && s.unit) {
+      // A label reading "1 packet per 10 gal" should still find the "packets" unit.
+      const stem = w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/s$/i, "");
+      const hit = (units || []).find(u => new RegExp("\\b" + stem(u.value) + "s?\\b", "i").test(s.unit));
+      if (hit) unit.value = hit.value;
+    }
+    return s;
+  }
   function equipLabel(id) {
     const r = findRec("equipment", id);
     return id + (r ? " " + TYPES.equipment.title(r) : "");
@@ -6253,7 +6341,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "74";
+  const APP_VERSION = "75";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });

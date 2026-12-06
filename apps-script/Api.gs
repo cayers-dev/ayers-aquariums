@@ -94,6 +94,11 @@ const API_FIELD_LISTS = {
                       "Manufacturer": ["Manufacturer", false],
                       "Water Type": ["Water Type", false, null, true],
                       "Product Type": ["Product Type", false],
+                      // The machine-readable half of Standard Dose, so a dose can be
+                      // worked out from the tank's water volume. Basis says whether the
+                      // rate is per tank or per the water being changed.
+                      "Dose Rate Unit": ["Dose Unit", false],
+                      "Dose Rate Basis": ["Dose Basis", false],
                       "Fish Safe": ["Safety", false], "Shrimp Safe": ["Safety", false],
                       "Snail Safe": ["Safety", false], "Plant Safe": ["Safety", false],
                       "Biofilter Safe": ["Safety", false],
@@ -107,7 +112,9 @@ const API_FIELD_LISTS = {
 };
 
 // Field types the app's forms use, worked out from the column name.
-const API_NUMBER_FIELDS = ["Volume (gal)", "Temp Min °F", "Temp Max °F", "Max Size (in)"];
+// Listed here so they are numbers, not long text: API_LONG_TEXT_PATTERN matches "Dose".
+const API_NUMBER_FIELDS = ["Volume (gal)", "Temp Min °F", "Temp Max °F", "Max Size (in)",
+                           "Dose Rate Amount", "Dose Rate Per Gallons"];
 const API_DATE_PATTERN = /(^| )Date($| )|Expires/;
 const API_LONG_TEXT_PATTERN = /Notes|Options|Purpose|Issues|Keywords|Warnings|Requirements|Ingredients|Effect|Dose|Frequency|Stores|Recommended Group|Measurement/;
 const API_URL_PATTERN = /URL$|Link$|Page$/;
