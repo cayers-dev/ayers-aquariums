@@ -58,6 +58,16 @@ const API_ASSIGN_TYPES = ["species", "equipment", "plants", "foods"];
 // Columns filled by formulas: never written by the app.
 const API_FORMULA_COLUMNS = ["Species Info", "Tank Info", "Equipment Info", "Plant Info"];
 
+// True for a header cell showing a spreadsheet error (#REF!, #N/A, ...).
+// API_FORMULA_COLUMNS matches columns by their header TEXT, so a helper formula that
+// breaks loses its protection at the moment it most needs it: the header stops reading
+// "Equipment Info", the column becomes an ordinary field on the form, and one save
+// writes a literal into it for good - which is what breaks the formula permanently.
+// A column headed by an error is hidden from forms and can never be written to.
+function apiBrokenHeader_(h) {
+   return /^#(REF!|N\/A|VALUE!|DIV\/0!|NAME\?|NUM!|NULL!|ERROR!)/i.test(String(h).trim());
+}
+
 // Dropdown lists (from the DropDownOptions tab) per table field.
 // strict = value must come from the list.
 const API_FIELD_LISTS = {
@@ -477,6 +487,8 @@ function apiSchema_(table, lists) {
    return headers
       .filter((h, i) => headers.indexOf(h) === i)
       .filter(h => API_FORMULA_COLUMNS.indexOf(h) === -1)
+      // A broken helper formula must never turn into an editable field.
+      .filter(h => !apiBrokenHeader_(h))
       .map(h => {
          const f = { name: h, type: "text" };
          if (h === def.id || h === "Test Type ID") f.readOnly = true;
@@ -886,7 +898,8 @@ function apiHeaderMap_(sheet) {
    const map = {};
    headers.forEach((h, i) => {
       const name = String(h).trim().toLowerCase();
-      if (name && !(name in map)) map[name] = i + 1;
+      // Leaving a broken header out of the map means no write can target that column.
+      if (name && !apiBrokenHeader_(name) && !(name in map)) map[name] = i + 1;
    });
    return { map: map, lastCol: lastCol };
 }
