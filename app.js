@@ -5700,16 +5700,21 @@
             w["Gallons"] !== "" && w["Gallons"] !== undefined ? fmtNum(w["Gallons"]) + " gal" : ""].filter(Boolean).join(" · ");
   }
   const wcFilters = w => String(w["Filters Cleaned"] || "").split(",").map(x => x.trim()).filter(Boolean);
+  // The subset of those where only the prefilter was done.
+  const wcPrefilters = w => String(w["Prefilter Only"] || "").split(",").map(x => x.trim()).filter(Boolean);
   function lastWaterChangeText(tankId) {
     const w = waterChangesFor(tankId)[0];
     return w ? "Last water change " + daysAgo(w["Performed At"]) : "No water changes logged";
   }
   function wcRow(w, showTank) {
     const f = wcFilters(w);
+    const pre = wcPrefilters(w);
+    // A prefilter rinse and a full strip-down are not the same job, so the row says which.
+    const label = x => equipLabel(x) + (pre.indexOf(x) !== -1 ? " (prefilter only)" : "");
     return '<div class="list-item' + (isLive(w) ? "" : " dim") + '"' + (canCorrectBy(w["Performed By"]) ? ' data-act="edit-wc" data-id="' + esc(w["Water Change ID"]) + '"' : "") + '><div class="body">' +
       '<div class="title">' + esc((showTank ? tankName(w["Tank ID"]) + " · " : "") + fmtDT(w["Performed At"])) + '</div>' +
       '<div class="sub">' + esc([wcAmount(w) || "Amount not recorded", daysAgo(w["Performed At"]), personName(w["Performed By"])].filter(Boolean).join(" · ")) + '</div>' +
-      (f.length ? '<div class="sub">Filter cleaned: ' + esc(f.map(equipLabel).join(", ")) + '</div>' : "") +
+      (f.length ? '<div class="sub">Filter cleaned: ' + esc(f.map(label).join(", ")) + '</div>' : "") +
       (w["Notes"] ? '<div class="sub">' + esc(w["Notes"]) + '</div>' : "") + '</div>' +
       (isLive(w) ? "" : '<span class="pill retired">Retired</span>') + '</div>';
   }
@@ -5945,10 +5950,37 @@
     } else tankId = rec["Tank ID"];
     $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
     const had = rec ? wcFilters(rec) : [];
+    const hadPre = rec ? wcPrefilters(rec) : [];
+    // Only a canister has a prefilter worth recording on its own; a hang-on-back's
+    // sponge comes off as part of cleaning it.
+    const isCanister = id => {
+      const r = findRec("equipment", id);
+      return !!r && /canister/i.test(String(r["Category"] || ""));
+    };
     const filterHtml = tank => {
       const ids = tankFilters(tank).concat(had.filter(x => tankFilters(tank).indexOf(x) === -1));
       if (!ids.length) return '<div class="hint">No filters are assigned to this tank. Add one under Equipment on the tank page.</div>';
-      return ids.map(x => '<label class="check"><input type="checkbox" class="wc-filter" value="' + esc(x) + '"' + (had.indexOf(x) !== -1 ? " checked" : "") + '> ' + esc(equipLabel(x)) + '</label>').join("");
+      return ids.map(x => {
+        const on = had.indexOf(x) !== -1;
+        const pre = hadPre.indexOf(x) !== -1;
+        return '<div class="wc-filter-row">' +
+          '<label class="check"><input type="checkbox" class="wc-filter" value="' + esc(x) + '"' + (on ? " checked" : "") + '> ' + esc(equipLabel(x)) + '</label>' +
+          (isCanister(x)
+            ? '<label class="check sub wc-pre-wrap"' + (on ? "" : ' hidden') + '><input type="checkbox" class="wc-prefilter" value="' + esc(x) + '"' + (pre ? " checked" : "") + '> Cleaned prefilter only</label>'
+            : "") +
+          '</div>';
+      }).join("");
+    };
+    // Keeps each prefilter box with its filter: it only means anything while the
+    // filter above it is ticked, and unticking the filter clears it.
+    const wireFilters = form => {
+      $$(".wc-filter", form).forEach(cb => cb.addEventListener("change", () => {
+        const wrap = cb.closest(".wc-filter-row");
+        const pre = wrap && $(".wc-pre-wrap", wrap);
+        if (!pre) return;
+        pre.hidden = !cb.checked;
+        if (!cb.checked) $("input", pre).checked = false;
+      }));
     };
     // Says which number the percentage is being worked out against, so a figure
     // based on the rated size rather than the real water volume is never a surprise.
@@ -5995,9 +6027,11 @@
         if (when) when.addEventListener("change", () => { refreshHint(); fill(); });
         if (tankSel) tankSel.addEventListener("change", () => {
           $("#wc-filters", form).innerHTML = filterHtml(tankSel.value);
+          wireFilters(form);
           refreshHint();
           fill();
         });
+        wireFilters(form);
         const rb = $("[data-retire]", form);
         if (rb) rb.addEventListener("click", async () => {
           try {
@@ -6012,11 +6046,14 @@
         if (g && num(g) === null) throw new Error("Gallons must be a number.");
         if (p && (num(p) <= 0 || num(p) > 100)) throw new Error("Percentage must be between 0 and 100.");
         const filters = $$(".wc-filter", form).filter(c => c.checked).map(c => c.value);
+        // Only counts where its own filter is ticked, so a hidden box can't sneak through.
+        const prefilters = $$(".wc-prefilter", form)
+          .filter(c => c.checked && filters.indexOf(c.value) !== -1).map(c => c.value);
         const when = $("#f_wctime", form).value;
         const notes = $("#f_wcnotes", form).value;
         if (!rec) {
           const tank = $("#f_wctank", form).value;
-          const ok = await write("logWaterChange", { tankId: tank, performedAt: when, percentage: p, gallons: g, filters: filters, notes: notes }, "Water change saved");
+          const ok = await write("logWaterChange", { tankId: tank, performedAt: when, percentage: p, gallons: g, filters: filters, prefilterOnly: prefilters, notes: notes }, "Water change saved");
           state.maintTank = tank; try { localStorage.setItem("aa_maint_tank", tank); } catch (e) { /* ignore */ }
           return ok;
         }
@@ -6026,6 +6063,7 @@
         if (num(p) !== num(rec["Percentage"])) changed.percentage = p;
         if (num(g) !== num(rec["Gallons"])) changed.gallons = g;
         if (filters.slice().sort().join(",") !== had.slice().sort().join(",")) changed.filters = filters;
+        if (prefilters.slice().sort().join(",") !== hadPre.slice().sort().join(",")) changed.prefilterOnly = prefilters;
         if (String(notes).trim() !== String(rec["Notes"] || "").trim()) changed.notes = notes;
         if (!Object.keys(changed).length) { toast("No changes"); return true; }
         return write("updateWaterChange", { id: id, values: changed }, "Water change updated");
@@ -6341,7 +6379,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "75";
+  const APP_VERSION = "76";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });

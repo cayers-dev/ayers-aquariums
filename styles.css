@@ -528,6 +528,10 @@ a.btn { text-decoration: none; }
 .suffix-wrap input { padding-right: 42px; }
 .suffix-wrap span { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 14px; pointer-events: none; }
 .check-list { display: flex; flex-direction: column; gap: 8px; }
+/* A filter and, indented under it, its prefilter-only tick. */
+.wc-filter-row { display: flex; flex-direction: column; }
+.check.sub { margin-left: 30px; padding: 2px 0 4px; font-size: 14px; color: var(--muted); }
+.check.sub input { width: 16px; height: 16px; }
 .trend .wc-mark line { stroke: #8a6cd1; stroke-width: 1.2; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
 .trend .wc-mark circle { fill: #8a6cd1; }
 .wc-key { display: flex; align-items: center; justify-content: flex-end; gap: 6px; font-size: 11px; color: var(--muted); margin-top: 2px; }

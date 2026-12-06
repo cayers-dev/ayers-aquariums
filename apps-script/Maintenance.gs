@@ -21,8 +21,13 @@ const MAINT_CONFIG = {
 };
 
 // Columns of the Water Changes tab, in order.
+// "Prefilter Only" sits after Status rather than beside Filters Cleaned where it
+// reads better: apiFormatWaterChangesTab_ addresses columns by letter, so putting
+// it mid-list would move Status out from under its own dropdown. It holds the
+// subset of Filters Cleaned where only the prefilter was done.
 const WATER_CHANGE_HEADERS = ["Water Change ID", "Tank ID", "Performed At", "Percentage", "Gallons",
-                              "Filters Cleaned", "Notes", "Performed By", "Logged At", "Status"];
+                              "Filters Cleaned", "Notes", "Performed By", "Logged At", "Status",
+                              "Prefilter Only"];
 
 
 // Returns the maintenance tabs, creating any that are missing.
@@ -36,6 +41,7 @@ function apiEnsureMaintTabs_() {
       wc.setFrozenRows(1);
       apiFormatWaterChangesTab_(wc);
    }
+   else apiTopUpHeaders_(wc, WATER_CHANGE_HEADERS);
    return { waterChanges: wc };
 }
 
@@ -103,6 +109,26 @@ function apiCleanFilters_(tankId, list, keep) {
    return out.join(", ");
 }
 
+// Only a canister has a prefilter worth recording separately, so only a canister
+// may be marked prefilter-only. A hang-on-back's sponge is part of cleaning it.
+function apiIsCanister_(equipmentId) {
+   const rec = apiFindById_("equipment", String(equipmentId || "").trim());
+   return !!rec && /canister/i.test(String(rec["Category"] || ""));
+}
+
+// The filters where only the prefilter was done. Always a subset of what was
+// cleaned: marking a filter prefilter-only without cleaning it says nothing.
+function apiCleanPrefilters_(list, cleaned) {
+   const did = String(cleaned || "").split(",").map(s => s.trim()).filter(Boolean);
+   const out = [];
+   (Array.isArray(list) ? list : String(list || "").split(",")).map(s => String(s).trim()).filter(Boolean).forEach(id => {
+      if (did.indexOf(id) === -1) throw apiError_("INVALID", id + " is marked prefilter only but isn't ticked as cleaned.");
+      if (!apiIsCanister_(id)) throw apiError_("INVALID", id + " isn't a canister filter, so it has no prefilter to record.");
+      if (out.indexOf(id) === -1) out.push(id);
+   });
+   return out.join(", ");
+}
+
 
 // ------------------------------------------------------------
 // Water changes
@@ -115,12 +141,14 @@ function apiLogWaterChange_(req, user) {
    if (!apiCanLogTank_(user, tankId)) throw apiError_("FORBIDDEN", "You can't log maintenance for that tank.");
    const amt = apiWaterChangeAmounts_(tankId, req.percentage, req.gallons, req.performedAt);
    const filters = apiCleanFilters_(tankId, req.filters);
+   const prefilters = apiCleanPrefilters_(req.prefilterOnly, filters);
    const tabs = apiEnsureMaintTabs_();
    const id = apiNextSeqId_(apiReadSheetRows_(tabs.waterChanges, "Water Change ID"), "Water Change ID", "WC-");
    apiAppendRow_(tabs.waterChanges, {
       "Water Change ID": id, "Tank ID": tankId, "Performed At": apiParseDateTime_(req.performedAt),
       "Percentage": amt.pct, "Gallons": amt.gal, "Filters Cleaned": filters,
-      "Notes": String(req.notes || "").trim(), "Performed By": apiWho_(user), "Logged At": new Date(), "Status": "Active"
+      "Notes": String(req.notes || "").trim(), "Performed By": apiWho_(user), "Logged At": new Date(), "Status": "Active",
+      "Prefilter Only": prefilters
    });
    apiLog_(user, "Log water change", "Water Changes", id + " / " + tankId,
       [amt.pct !== "" ? amt.pct + "%" : "", amt.gal !== "" ? amt.gal + " gal" : "", filters ? "filters cleaned: " + filters : ""].filter(Boolean).join(", "));
@@ -152,6 +180,19 @@ function apiUpdateWaterChange_(req, user) {
    if ("filters" in v) {
       const had = String(row["Filters Cleaned"] || "").split(",").map(s => s.trim()).filter(Boolean);
       values["Filters Cleaned"] = apiCleanFilters_(row["Tank ID"], v.filters, had);
+   }
+   if ("prefilterOnly" in v || "filters" in v) {
+      // Checked against whatever the cleaned list ends up as, so unticking a filter
+      // can't leave it behind marked prefilter-only.
+      const cleaned = "Filters Cleaned" in values ? values["Filters Cleaned"] : row["Filters Cleaned"];
+      if ("prefilterOnly" in v) values["Prefilter Only"] = apiCleanPrefilters_(v.prefilterOnly, cleaned);
+      else {
+         // Carried over rather than sent: a filter that is no longer cleaned just
+         // drops off, instead of blocking an edit the person didn't make.
+         const did = String(cleaned || "").split(",").map(s => s.trim()).filter(Boolean);
+         values["Prefilter Only"] = String(row["Prefilter Only"] || "").split(",").map(s => s.trim())
+            .filter(id => id && did.indexOf(id) !== -1).join(", ");
+      }
    }
    if ("notes" in v) values["Notes"] = String(v.notes || "").trim();
    const changes = apiWriteChanges_(tabs.waterChanges, row._row, row, values);

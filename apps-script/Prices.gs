@@ -54,8 +54,16 @@ function apiPriceTab_(name, headers, widths, formats) {
       Object.keys(formats || {}).forEach(a1 => sheet.getRange(a1).setNumberFormat(formats[a1]));
       return sheet;
    }
-   // A tab built before a column existed gets it added at the end, so a release
-   // that adds a field doesn't silently drop it on every write.
+   apiTopUpHeaders_(sheet, headers);
+   return sheet;
+}
+
+// A tab built before a column existed gets it added at the end, so a release that
+// adds a field doesn't silently drop it on every write. Always appends rather than
+// inserting, because every other tab's formatting and validation is addressed by
+// column letter: moving a column would quietly point those at the wrong one.
+// Writes go by header name, so where the column sits does not matter.
+function apiTopUpHeaders_(sheet, headers) {
    const have = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getValues()[0]
                      .map(h => String(h).trim());
    headers.forEach(h => {
