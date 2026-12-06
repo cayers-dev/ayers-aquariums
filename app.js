@@ -1246,7 +1246,7 @@
               ', gathered ' + esc(fmtDate(p["Date Gathered"])) + ')? This can’t be undone.</p>',
             onSubmit: async () => {
               const ok = await write("deletePrice", { priceId: priceId }, "Price deleted");
-              $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+              closeAllSheets();
               return ok;
             }
           });
@@ -1759,7 +1759,7 @@
             body: '<p>Delete dose ' + esc(d["Dose No"]) + ' (' + esc(fmtDT(d["Given At"])) + ')? The doses after it are renumbered.</p>',
             onSubmit: async () => {
               const ok = await write("deleteDose", { doseId: doseId }, "Dose deleted");
-              $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+              closeAllSheets();
               return ok;
             }
           });
@@ -3320,7 +3320,7 @@
         ' (marked inactive, Date Removed ' + esc(date) + ') and add ' + (many ? "everything you picked" : "it") + ' to <b>' + esc(tankId + " " + tankName(tankId)) + '</b>?</p>',
       onSubmit: async () => {
         const ok = await write(many ? "addAssignments" : "add", Object.assign({ confirmMove: true }, payload), successMsg || "Moved to " + tankName(tankId));
-        $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+        closeAllSheets();
         return ok;
       }
     });
@@ -3424,6 +3424,13 @@
   // Each one says what goes before it goes, and the Change Log keeps the
   // record that it existed.
   // ------------------------------------------------------------------
+  // Shuts every open sheet. Used after a delete, where the sheets underneath are
+  // showing a record that has just stopped existing.
+  function closeAllSheets() {
+    $$(".sheet-backdrop").forEach(b => b.remove());
+    document.body.style.overflow = "";
+  }
+
   const DELETE_HINT = '<p class="hint">Retire it instead to hide it but keep its history. The delete is noted in the Change Log.</p>';
 
   function confirmDelete(opts) {
@@ -3436,6 +3443,9 @@
         (opts.warn ? '<p>' + opts.warn + '</p>' : "") + DELETE_HINT,
       onSubmit: async () => {
         const ok = await write(opts.action, { id: opts.id }, opts.done);
+        // These are opened from the record's own sheet, which is now showing
+        // something that no longer exists - so every sheet goes, not just this one.
+        closeAllSheets();
         if (opts.after) opts.after();
         return ok;
       }
@@ -5625,7 +5635,7 @@
       onReady: form => $("[data-retire]", form).addEventListener("click", async () => {
         try {
           await write("retireWaterReading", { id: id, restore: !isLive(r) }, isLive(r) ? "Reading retired" : "Reading restored");
-          $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+          closeAllSheets();
         } catch (err) { toast(err.message, true); }
       }),
       onSubmit: vals => {
@@ -5927,7 +5937,7 @@
       if (from) tankId = from["Tank ID"];
       if (!canLogTank(tankId)) tankId = loggable[0]["Tank ID"];
     } else tankId = rec["Tank ID"];
-    $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+    closeAllSheets();
     const cur = rec || from || {};
     const kept = cur["Maintenance Type"] && (state.maintNoteTypes || []).indexOf(cur["Maintenance Type"]) === -1 ? [cur["Maintenance Type"]] : [];
     const types = alpha((state.maintNoteTypes || []).concat(kept));
@@ -5971,7 +5981,7 @@
         if (rb) rb.addEventListener("click", async () => {
           try {
             await write("retireMaintNote", { id: id, restore: !isLive(rec) }, isLive(rec) ? "Note retired" : "Note restored");
-            $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+            closeAllSheets();
           } catch (err) { toast(err.message, true); }
         });
       },
@@ -6074,7 +6084,7 @@
       if (!loggable.length) { toast("You don’t have any tanks assigned.", true); return; }
       if (!canLogTank(tankId)) tankId = loggable[0]["Tank ID"];
     } else tankId = rec["Tank ID"];
-    $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+    closeAllSheets();
     const had = rec ? wcFilters(rec) : [];
     const hadWork = rec ? wcFilterWork(rec) : {};
     const workOptions = (state.filterCleaningOptions && state.filterCleaningOptions.length
@@ -6182,7 +6192,7 @@
         if (rb) rb.addEventListener("click", async () => {
           try {
             await write("retireWaterChange", { id: id, restore: !isLive(rec) }, isLive(rec) ? "Water change retired" : "Water change restored");
-            $$(".sheet-backdrop").forEach(b => b.remove()); document.body.style.overflow = "";
+            closeAllSheets();
           } catch (err) { toast(err.message, true); }
         });
       },
@@ -6533,7 +6543,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "78";
+  const APP_VERSION = "79";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });
