@@ -21,13 +21,20 @@ const MAINT_CONFIG = {
 };
 
 // Columns of the Water Changes tab, in order.
-// "Prefilter Only" sits after Status rather than beside Filters Cleaned where it
+// "Filter Cleaning" sits after Status rather than beside Filters Cleaned where it
 // reads better: apiFormatWaterChangesTab_ addresses columns by letter, so putting
-// it mid-list would move Status out from under its own dropdown. It holds the
-// subset of Filters Cleaned where only the prefilter was done.
+// it mid-list would move Status out from under its own dropdown. It holds what was
+// done to each canister, as "EQ-4: Water Only, EQ-6: Full Cleaning".
 const WATER_CHANGE_HEADERS = ["Water Change ID", "Tank ID", "Performed At", "Percentage", "Gallons",
                               "Filters Cleaned", "Notes", "Performed By", "Logged At", "Status",
-                              "Prefilter Only"];
+                              "Filter Cleaning"];
+
+// What can be done to a canister. Editable on the Lists screen like any other
+// lookup, so these are only the starting values.
+const FILTER_WORK = {
+   list: "Filter Cleaning",
+   defaults: ["Full Cleaning", "Water Only", "Propeller Only", "Water and Propeller", "Prefilter Only"]
+};
 
 
 // Returns the maintenance tabs, creating any that are missing.
@@ -55,9 +62,24 @@ function apiFormatWaterChangesTab_(sh) {
 }
 
 // Maintenance data for the app's startup load.
+// "EQ-4: Water Only, EQ-6: Full Cleaning" back into { "EQ-4": "Water Only", ... }.
+function apiParseFilterWork_(text) {
+   const out = {};
+   String(text || "").split(",").forEach(function (part) {
+      const bits = String(part).split(":");
+      if (bits.length < 2) return;
+      const id = bits.shift().trim();
+      const val = bits.join(":").trim();
+      if (id && val) out[id] = val;
+   });
+   return out;
+}
+
 function apiMaintBootstrap_(user) {
    const tabs = apiEnsureMaintTabs_();
-   return { waterChanges: apiReadSheetRows_(tabs.waterChanges, "Water Change ID") };
+   apiSeedFilterWork_();
+   return { waterChanges: apiReadSheetRows_(tabs.waterChanges, "Water Change ID"),
+            filterCleaningOptions: apiFilterCleaningOptions_() };
 }
 
 // Active filter equipment assigned to a tank (Category starting "Filter").
@@ -116,15 +138,43 @@ function apiIsCanister_(equipmentId) {
    return !!rec && /canister/i.test(String(rec["Category"] || ""));
 }
 
-// The filters where only the prefilter was done. Always a subset of what was
-// cleaned: marking a filter prefilter-only without cleaning it says nothing.
-function apiCleanPrefilters_(list, cleaned) {
+// The options, from the Lookups tab, falling back to the starting set.
+function apiFilterCleaningOptions_() {
+   const vals = apiReadLookups_().filter(r => r.type === FILTER_WORK.list && !r.inactive).map(r => r.value);
+   return vals.length ? vals : FILTER_WORK.defaults;
+}
+
+// Puts the starting options on the Lookups tab, if that list is empty.
+function apiSeedFilterWork_() {
+   if (apiReadLookups_().some(r => r.type === FILTER_WORK.list)) return;
+   const system = { id: "", email: "", name: "Setup", role: "Admin", tanks: [] };
+   FILTER_WORK.defaults.forEach(v => apiEnsureLookupValue_(FILTER_WORK.list, v, system));
+}
+
+// What was done to each canister, stored as "EQ-4: Water Only, EQ-6: Full Cleaning".
+// Recording the whole job rather than one tick is the point: "cleaned" alone never
+// said whether the canister was stripped down or the water just changed out.
+// A canister ticked as cleaned must say which, so the history is never ambiguous.
+function apiCleanFilterWork_(map, cleaned) {
    const did = String(cleaned || "").split(",").map(s => s.trim()).filter(Boolean);
+   const options = apiFilterCleaningOptions_();
+   const m = map && typeof map === "object" && !Array.isArray(map) ? map : {};
    const out = [];
-   (Array.isArray(list) ? list : String(list || "").split(",")).map(s => String(s).trim()).filter(Boolean).forEach(id => {
-      if (did.indexOf(id) === -1) throw apiError_("INVALID", id + " is marked prefilter only but isn't ticked as cleaned.");
-      if (!apiIsCanister_(id)) throw apiError_("INVALID", id + " isn't a canister filter, so it has no prefilter to record.");
-      if (out.indexOf(id) === -1) out.push(id);
+   did.forEach(id => {
+      // Only a canister has water and a propeller to tell apart; a hang-on-back
+      // is cleaned or it isn't.
+      if (!apiIsCanister_(id)) return;
+      const raw = String(m[id] || "").trim();
+      if (!raw) throw apiError_("INVALID", "Say what was cleaned on " + id + ".");
+      const hit = options.filter(function (o) { return o.toLowerCase() === raw.toLowerCase(); })[0];
+      if (!hit) throw apiError_("INVALID", raw + " isn't one of the filter cleaning options.");
+      out.push(id + ": " + hit);
+   });
+   // Work recorded against a filter that wasn't cleaned is a mistake, not a detail.
+   Object.keys(m).forEach(function (id) {
+      if (String(m[id] || "").trim() && did.indexOf(id) === -1) {
+         throw apiError_("INVALID", id + " has cleaning recorded but isn't ticked as cleaned.");
+      }
    });
    return out.join(", ");
 }
@@ -141,14 +191,14 @@ function apiLogWaterChange_(req, user) {
    if (!apiCanLogTank_(user, tankId)) throw apiError_("FORBIDDEN", "You can't log maintenance for that tank.");
    const amt = apiWaterChangeAmounts_(tankId, req.percentage, req.gallons, req.performedAt);
    const filters = apiCleanFilters_(tankId, req.filters);
-   const prefilters = apiCleanPrefilters_(req.prefilterOnly, filters);
+   const filterWork = apiCleanFilterWork_(req.filterCleaning, filters);
    const tabs = apiEnsureMaintTabs_();
    const id = apiNextSeqId_(apiReadSheetRows_(tabs.waterChanges, "Water Change ID"), "Water Change ID", "WC-");
    apiAppendRow_(tabs.waterChanges, {
       "Water Change ID": id, "Tank ID": tankId, "Performed At": apiParseDateTime_(req.performedAt),
       "Percentage": amt.pct, "Gallons": amt.gal, "Filters Cleaned": filters,
       "Notes": String(req.notes || "").trim(), "Performed By": apiWho_(user), "Logged At": new Date(), "Status": "Active",
-      "Prefilter Only": prefilters
+      "Filter Cleaning": filterWork
    });
    apiLog_(user, "Log water change", "Water Changes", id + " / " + tankId,
       [amt.pct !== "" ? amt.pct + "%" : "", amt.gal !== "" ? amt.gal + " gal" : "", filters ? "filters cleaned: " + filters : ""].filter(Boolean).join(", "));
@@ -181,18 +231,12 @@ function apiUpdateWaterChange_(req, user) {
       const had = String(row["Filters Cleaned"] || "").split(",").map(s => s.trim()).filter(Boolean);
       values["Filters Cleaned"] = apiCleanFilters_(row["Tank ID"], v.filters, had);
    }
-   if ("prefilterOnly" in v || "filters" in v) {
+   if ("filterCleaning" in v || "filters" in v) {
       // Checked against whatever the cleaned list ends up as, so unticking a filter
-      // can't leave it behind marked prefilter-only.
+      // can't leave its cleaning behind.
       const cleaned = "Filters Cleaned" in values ? values["Filters Cleaned"] : row["Filters Cleaned"];
-      if ("prefilterOnly" in v) values["Prefilter Only"] = apiCleanPrefilters_(v.prefilterOnly, cleaned);
-      else {
-         // Carried over rather than sent: a filter that is no longer cleaned just
-         // drops off, instead of blocking an edit the person didn't make.
-         const did = String(cleaned || "").split(",").map(s => s.trim()).filter(Boolean);
-         values["Prefilter Only"] = String(row["Prefilter Only"] || "").split(",").map(s => s.trim())
-            .filter(id => id && did.indexOf(id) !== -1).join(", ");
-      }
+      const sent = "filterCleaning" in v ? v.filterCleaning : apiParseFilterWork_(row["Filter Cleaning"]);
+      values["Filter Cleaning"] = apiCleanFilterWork_(sent, cleaned);
    }
    if ("notes" in v) values["Notes"] = String(v.notes || "").trim();
    const changes = apiWriteChanges_(tabs.waterChanges, row._row, row, values);

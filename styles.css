@@ -528,9 +528,11 @@ a.btn { text-decoration: none; }
 .suffix-wrap input { padding-right: 42px; }
 .suffix-wrap span { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 14px; pointer-events: none; }
 .check-list { display: flex; flex-direction: column; gap: 8px; }
-/* A filter and, indented under it, its prefilter-only tick. */
-.wc-filter-row { display: flex; flex-direction: column; }
-.check.sub { margin-left: 30px; padding: 2px 0 4px; font-size: 14px; color: var(--muted); }
+/* A filter and, indented under it, what was done to it. */
+.wc-filter-row { display: flex; flex-direction: column; margin-bottom: 4px; }
+.wc-work { display: flex; flex-direction: column; margin: 2px 0 6px 30px;
+           border-left: 2px solid var(--line); padding-left: 10px; }
+.check.sub { padding: 3px 0; font-size: 14px; color: var(--muted); }
 .check.sub input { width: 16px; height: 16px; }
 .trend .wc-mark line { stroke: #8a6cd1; stroke-width: 1.2; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
 .trend .wc-mark circle { fill: #8a6cd1; }
