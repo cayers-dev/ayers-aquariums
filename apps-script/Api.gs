@@ -235,6 +235,14 @@ function apiRoute_(req, user) {
       case "deleteRecord":        return apiWrite_(() => apiDeleteRecord_(req, user));
       case "deleteReceipt":       return apiWrite_(() => apiDeleteReceipt_(req, user));
       case "deletePhoto":         return apiWrite_(() => apiDeletePhoto_(req, user));
+      // The records that used to only retire (Delete.gs)
+      case "deleteWaterSession":  return apiWrite_(() => apiDeleteWaterSession_(req, user));
+      case "deleteWaterReading":  return apiWrite_(() => apiDeleteWaterReading_(req, user));
+      case "deleteWaterChange":   return apiWrite_(() => apiDeleteWaterChange_(req, user));
+      case "deleteMaintNote":     return apiWrite_(() => apiDeleteMaintNote_(req, user));
+      case "deleteTankVolume":    return apiWrite_(() => apiDeleteTankVolume_(req, user));
+      case "deleteTestType":      return apiWrite_(() => apiDeleteTestType_(req, user));
+      case "deleteUser":          return apiWrite_(() => apiDeleteUser_(req, user));
       default: throw apiError_("BAD_REQUEST", "Unknown action.");
    }
 }

@@ -217,3 +217,178 @@ function apiDeletePhoto_(req, user) {
    CacheService.getScriptCache().remove("item_photo_ids");
    return { deleted: p["Photo ID"] };
 }
+
+
+// ============================================================
+// THE RECORDS THAT USED TO ONLY RETIRE
+//
+// Retiring hides a record and keeps it. Deleting takes the row off the sheet,
+// and Sheets' own version history is the only way back - so each of these
+// writes to the Change Log BEFORE removing anything, keeping the ID, the
+// title and the counts. The log is the one place a delete can't erase.
+//
+// Two of them refuse rather than cascade. A test type is named by hundreds of
+// readings and a user is stamped on everything they ever logged: deleting
+// either would quietly damage records that aren't the one being deleted.
+// ============================================================
+
+// One water test session and every reading taken in it.
+// req: { id }
+function apiDeleteWaterSession_(req, user) {
+   apiRequireCan_(user, "deleteRecords");
+   const tabs = apiEnsureWaterTabs_();
+   const id = String(req.id || "").trim();
+   const rec = apiReadSheetRows_(tabs.sessions, "Session ID").find(r => r["Session ID"] === id);
+   if (!rec) throw apiError_("NOT_FOUND", "That test session no longer exists.");
+
+   const counts = {};
+   counts["readings"] = apiDeleteRowsWhere_(tabs.tests, "Session ID", v => String(v).trim() === id).count;
+   apiLog_(user, "Delete", "Water Test Sessions", id,
+           apiTankLabel_(rec["Tank ID"]) + " " + apiDateText_(rec["Tested At"]) + ". " +
+           (apiCountsText_(counts) ? "Also deleted: " + apiCountsText_(counts) : "It had no readings."));
+   apiDeleteRowsWhere_(tabs.sessions, "Session ID", v => String(v).trim() === id);
+   return { deleted: id, also: counts };
+}
+
+// One reading on its own. The session it belonged to stays.
+// req: { id }
+function apiDeleteWaterReading_(req, user) {
+   apiRequireCan_(user, "deleteRecords");
+   const tabs = apiEnsureWaterTabs_();
+   const id = String(req.id || "").trim();
+   const rec = apiReadSheetRows_(tabs.tests, "Test ID").find(r => r["Test ID"] === id);
+   if (!rec) throw apiError_("NOT_FOUND", "That reading no longer exists.");
+   apiLog_(user, "Delete", "Water Tests", id,
+           [rec["Test Type ID"], rec["Value"], rec["Units"]].filter(String).join(" ") + " from " + rec["Session ID"]);
+   apiDeleteRowsWhere_(tabs.tests, "Test ID", v => String(v).trim() === id);
+   return { deleted: id };
+}
+
+// One water change.
+// req: { id }
+function apiDeleteWaterChange_(req, user) {
+   apiRequireCan_(user, "deleteRecords");
+   const tabs = apiEnsureMaintTabs_();
+   const id = String(req.id || "").trim();
+   const rec = apiReadSheetRows_(tabs.waterChanges, "Water Change ID").find(r => r["Water Change ID"] === id);
+   if (!rec) throw apiError_("NOT_FOUND", "That water change no longer exists.");
+   apiLog_(user, "Delete", "Water Changes", id,
+           apiTankLabel_(rec["Tank ID"]) + " " + apiDateText_(rec["Performed At"]) +
+           (rec["Percentage"] !== "" ? ", " + rec["Percentage"] + "%" : "") +
+           (rec["Gallons"] !== "" ? " / " + rec["Gallons"] + " gal" : ""));
+   apiDeleteRowsWhere_(tabs.waterChanges, "Water Change ID", v => String(v).trim() === id);
+   return { deleted: id };
+}
+
+// One maintenance note.
+// req: { id }
+function apiDeleteMaintNote_(req, user) {
+   apiRequireCan_(user, "deleteRecords");
+   const sheet = apiEnsureNotesTab_();
+   const id = String(req.id || "").trim();
+   const rec = apiReadSheetRows_(sheet, "Note ID").find(r => r["Note ID"] === id);
+   if (!rec) throw apiError_("NOT_FOUND", "That note no longer exists.");
+   apiLog_(user, "Delete", "Maintenance Notes", id,
+           apiTankLabel_(rec["Tank ID"]) + ": " + String(rec["Summary"] || "").slice(0, 120));
+   apiDeleteRowsWhere_(sheet, "Note ID", v => String(v).trim() === id);
+   return { deleted: id };
+}
+
+// One recorded tank volume. Deleting the one in effect changes what every water
+// change and dose on or after its date is worked out against, so the log says which.
+// req: { id }
+function apiDeleteTankVolume_(req, user) {
+   apiRequireCan_(user, "deleteRecords");
+   const sheet = apiVolumesSheet_();
+   const id = String(req.id || "").trim();
+   const rec = apiReadPriceTab_(TV_CONFIG.sheetName, "Volume ID").find(r => r["Volume ID"] === id);
+   if (!rec) throw apiError_("NOT_FOUND", "That volume entry no longer exists.");
+   apiLog_(user, "Delete", TV_CONFIG.sheetName, id,
+           apiTankLabel_(rec["Tank ID"]) + " " + rec["Actual Volume (gal)"] + " gal from " +
+           String(rec["Effective From"]).slice(0, 10) +
+           ". Anything on or after that date now reads the entry before it.");
+   apiDeleteRowsWhere_(sheet, "Volume ID", v => String(v).trim() === id);
+   return { deleted: id };
+}
+
+// A test type, but only while nothing uses it. Readings name their type by ID,
+// so removing one that is in use would leave them pointing at nothing - and the
+// reading is the measurement, which is worth more than the tidy-up.
+// req: { id }
+function apiDeleteTestType_(req, user) {
+   apiRequireCan_(user, "deleteRecords");
+   const tabs = apiEnsureWaterTabs_();
+   const id = String(req.id || "").trim();
+   const rec = apiReadTestTypes_().find(t => t["Test Type ID"] === id);
+   if (!rec) throw apiError_("NOT_FOUND", "That test type no longer exists.");
+
+   const used = apiReadSheetRows_(tabs.tests, "Test ID")
+      .filter(r => String(r["Test Type ID"]).trim() === id).length;
+   if (used) {
+      throw apiError_("IN_USE", id + " " + rec["Name"] + " is on " + used + " reading" + (used === 1 ? "" : "s") +
+         ", so it can't be deleted. Retire it instead - it stops being offered on new tests and the old readings keep their name.");
+   }
+   // Target ranges name the type too, and those go with it.
+   const counts = {};
+   counts["target ranges"] = apiDeleteRowsWhere_(apiSheet_("waterParameters"), "Test Type ID", v => String(v).trim() === id).count;
+   apiLog_(user, "Delete", "Test Types", id, rec["Name"] +
+           ". " + (apiCountsText_(counts) ? "Also deleted: " + apiCountsText_(counts) : "Nothing referred to it."));
+   apiDeleteRowsWhere_(tabs.types, "Test Type ID", v => String(v).trim() === id);
+   return { deleted: id, also: counts };
+}
+
+// A user, but only while nothing of theirs is on record. Their ID is stamped on
+// every test, dose, water change and note they logged; deleting the person would
+// leave that work crediting an ID that no longer resolves to a name.
+// req: { id }
+function apiDeleteUser_(req, user) {
+   apiRequireCan_(user, "deleteRecords");
+   apiRequireAdmin_(user);
+   const id = String(req.id || "").trim();
+   const all = apiGetUsers_(true);
+   const rec = all.find(u => u.id === id);
+   if (!rec) throw apiError_("NOT_FOUND", "That user no longer exists.");
+   if (rec.id === user.id) throw apiError_("INVALID", "You can't delete your own account.");
+
+   const work = apiUserWorkCounts_(id);
+   const total = Object.keys(work).reduce((n, k) => n + work[k], 0);
+   if (total) {
+      throw apiError_("IN_USE", rec.name + " has " + apiCountsText_(work) +
+         " on record, so the account can't be deleted. Set them to inactive instead - they lose access and their work keeps their name.");
+   }
+   const usersSheet = apiEnsureSupportTabs_().users;
+   apiLog_(user, "Delete", "App Users", id, rec.name + " (" + rec.email + "), " + rec.role + ". Nothing of theirs was on record.");
+   apiDeleteRowsWhere_(usersSheet, "User ID", v => String(v).trim() === id);
+   apiClearUsersCache_();
+   return { deleted: id };
+}
+
+// Everything a user is stamped on. Only non-zero counts come back.
+function apiUserWorkCounts_(id) {
+   const is = v => String(v).trim() === id;
+   const tally = (sheet, header) => {
+      if (!sheet) return 0;
+      try { return apiReadSheetRows_(sheet, apiHeaderValues_(sheet)[0]).filter(r => is(r[header])).length; }
+      catch (e) { return 0; }
+   };
+   const water = apiEnsureWaterTabs_();
+   const maint = apiEnsureMaintTabs_();
+   const out = {
+      "water test sessions": tally(water.sessions, "Tested By"),
+      "water test readings": tally(water.tests, "Tested By"),
+      "water changes": tally(maint.waterChanges, "Performed By"),
+      "maintenance notes": tally(apiTabOrNull_(MNOTE_CONFIG.sheetName), "Logged By"),
+      "tank volumes": tally(apiTabOrNull_(TV_CONFIG.sheetName), "Recorded By"),
+      "treatments": tally(apiTabOrNull_(TRT_CONFIG.sheetName), "Started By")
+   };
+   Object.keys(out).forEach(k => { if (!out[k]) delete out[k]; });
+   return out;
+}
+
+// "TK-8 Chris Work" for a log line. apiTankName_ (Api.gs) gives the name alone,
+// and a log entry needs the ID beside it to stay readable once the tank is gone.
+function apiTankLabel_(tankId) {
+   const id = String(tankId || "").trim();
+   const name = apiTankName_(id);
+   return name ? id + " " + name : id;
+}

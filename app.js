@@ -3417,6 +3417,111 @@
     });
   }
 
+
+  // ------------------------------------------------------------------
+  // Deleting the records that used to only retire.
+  // Retire hides and keeps; delete takes the row off the sheet for good.
+  // Each one says what goes before it goes, and the Change Log keeps the
+  // record that it existed.
+  // ------------------------------------------------------------------
+  const DELETE_HINT = '<p class="hint">Retire it instead to hide it but keep its history. The delete is noted in the Change Log.</p>';
+
+  function confirmDelete(opts) {
+    openSheet({
+      title: opts.title,
+      submitLabel: "Delete permanently",
+      danger: true,
+      body: '<p>Permanently delete <b>' + esc(opts.what) + '</b>? This can\u2019t be undone from the app.</p>' +
+        (opts.also ? '<p>This also deletes:</p><ul>' + opts.also + '</ul>' : "") +
+        (opts.warn ? '<p>' + opts.warn + '</p>' : "") + DELETE_HINT,
+      onSubmit: async () => {
+        const ok = await write(opts.action, { id: opts.id }, opts.done);
+        if (opts.after) opts.after();
+        return ok;
+      }
+    });
+  }
+
+  function deleteWaterSessionForm(id) {
+    const s = (state.waterSessions || []).find(x => x["Session ID"] === id);
+    if (!s) return;
+    const n = (state.waterTests || []).filter(t => t["Session ID"] === id).length;
+    confirmDelete({ action: "deleteWaterSession", id: id, done: "Test session deleted",
+      title: "Delete test session",
+      what: id + " \u00b7 " + tankName(s["Tank ID"]) + " \u00b7 " + fmtDT(s["Tested At"]),
+      also: n ? "<li>" + n + " reading" + (n === 1 ? "" : "s") + " taken in it</li>" : "",
+      after: () => { location.hash = "#/water"; } });
+  }
+
+  function deleteWaterReadingForm(id) {
+    const t = (state.waterTests || []).find(x => x["Test ID"] === id);
+    if (!t) return;
+    confirmDelete({ action: "deleteWaterReading", id: id, done: "Reading deleted",
+      title: "Delete reading",
+      what: [(state.testTypes || []).filter(x => x["Test Type ID"] === t["Test Type ID"]).map(x => x["Name"])[0] || t["Test Type ID"],
+             t["Value"], t["Units"]].filter(Boolean).join(" ") + " \u00b7 " + id,
+      warn: "The session it belongs to stays." });
+  }
+
+  function deleteWaterChangeForm(id) {
+    const w = (state.waterChanges || []).find(x => x["Water Change ID"] === id);
+    if (!w) return;
+    confirmDelete({ action: "deleteWaterChange", id: id, done: "Water change deleted",
+      title: "Delete water change",
+      what: id + " \u00b7 " + tankName(w["Tank ID"]) + " \u00b7 " + fmtDT(w["Performed At"]) +
+            (wcAmount(w) ? " \u00b7 " + wcAmount(w) : "") });
+  }
+
+  function deleteMaintNoteForm(id) {
+    const m = (state.maintNotes || []).find(x => x["Note ID"] === id);
+    if (!m) return;
+    confirmDelete({ action: "deleteMaintNote", id: id, done: "Note deleted",
+      title: "Delete note",
+      what: id + " \u00b7 " + tankName(m["Tank ID"]) + " \u00b7 " + String(m["Summary"] || "").slice(0, 80) });
+  }
+
+  function deleteTankVolumeForm(id) {
+    const v = (state.tankVolumes || []).find(x => x["Volume ID"] === id);
+    if (!v) return;
+    confirmDelete({ action: "deleteTankVolume", id: id, done: "Volume entry deleted",
+      title: "Delete volume entry",
+      what: fmtNum(v["Actual Volume (gal)"]) + " gal from " + fmtDate(String(v["Effective From"]).slice(0, 10)) +
+            " \u00b7 " + tankName(v["Tank ID"]),
+      warn: "Water changes and doses on or after that date will be worked out against the entry before it." });
+  }
+
+  function deleteTestTypeForm(id) {
+    const t = (state.testTypes || []).find(x => x["Test Type ID"] === id);
+    if (!t) return;
+    // Refused server-side too; checking here saves a round trip and explains better.
+    const used = (state.waterTests || []).filter(r => r["Test Type ID"] === id).length;
+    if (used) {
+      // The server refuses this too; saying so here explains it better than an error.
+      return confirmSheet({
+        title: "Can't delete " + id + " " + t["Name"],
+        body: '<p>It\u2019s on <b>' + used + ' reading' + (used === 1 ? "" : "s") + '</b>. Deleting it would leave them ' +
+              'naming a test type that no longer exists, and the reading is the measurement \u2014 it\u2019s worth more than the tidy-up.</p>' +
+              '<p>Retiring it does what you probably want: it stops being offered on new tests, and the old readings keep their name.</p>',
+        yes: "Retire it instead", no: "Cancel"
+      }).then(async ok => {
+        if (!ok) return;
+        try { await write("retireTestType", { id: id }, "Test type retired"); }
+        catch (err) { toast(err.message, true); }
+      });
+    }
+    confirmDelete({ action: "deleteTestType", id: id, done: "Test type deleted",
+      title: "Delete test type", what: id + " " + t["Name"],
+      warn: "Nothing has been measured with it." });
+  }
+
+  function deleteUserForm(id) {
+    const u = (state.users || []).find(x => x.id === id);
+    if (!u) return;
+    confirmDelete({ action: "deleteUser", id: id, done: "User deleted",
+      title: "Delete user", what: u.name + " (" + u.email + ")",
+      warn: "If anything of theirs is on record the app will refuse, and you should set them inactive instead." });
+  }
+
   function deleteReceiptForm(id) {
     const r = findReceipt(id);
     if (!r) return;
@@ -3627,7 +3732,11 @@
             '<a href="#/roles">Roles &amp; permissions</a>.</div></div>' +
         '<div class="field" id="tank-picks"' + (roleHas(u.role, "allTanks") ? " hidden" : "") + '><label>Assigned tanks</label>' +
           '<div class="hint" id="tank-picks-hint">' + esc(tankPickHint(u.role)) + '</div>' + tankBoxes + '</div>' +
-        '<div class="field"><label class="check"><input type="checkbox" name="active"' + (u.active ? " checked" : "") + '> Active (can sign in)</label></div>',
+        '<div class="field"><label class="check"><input type="checkbox" name="active"' + (u.active ? " checked" : "") + '> Active (can sign in)</label></div>' +
+        (editing && !isMe && can("deleteRecords")
+          ? '<div class="actions"><button type="button" class="btn danger" data-act="delete-user" data-id="' + esc(u.id) + '">Delete user</button></div>' +
+            '<p class="hint">Only possible while nothing of theirs is on record. Otherwise untick Active \u2014 they lose access and their work keeps their name.</p>'
+          : ""),
       onReady: form => {
         $("#f_role", form).addEventListener("change", e => {
           $("#tank-picks", form).hidden = roleHas(e.target.value, "allTanks");
@@ -5224,7 +5333,10 @@
         (delta !== null && delta !== 0 ? ' <span class="sub">' + (delta > 0 ? "+" : "") + esc(fmtNum(delta)) + ' gal</span>' : "") +
         (retired ? ' <span class="sub">· retired</span>' : "") + '</div>' +
       '<div class="sub">' + esc([fmtDate(String(v["Effective From"]).slice(0, 10)), v["How"], v["Reason"],
-                                 personName(v["Recorded By"])].filter(Boolean).join(" · ")) + '</div></div></div>';
+                                 personName(v["Recorded By"])].filter(Boolean).join(" · ")) + '</div></div>' +
+      // On the row rather than in the sheet, so "Close" can never mean delete.
+      (can("deleteRecords") ? '<button class="btn danger small" data-act="delete-volume" data-id="' + esc(v["Volume ID"]) + '">Delete</button>' : "") +
+      '</div>';
   }
 
   // Every volume ever recorded for one tank, newest first.
@@ -5479,7 +5591,8 @@
             '<div class="sub">' + esc([r["Notes"], isLive(r) ? "" : "Retired"].filter(Boolean).join(" · ")) + '</div></div>' +
             (isLive(r) ? resultPill(r["Result"]) : "") + '</div>';
         }).join("") + '</div>' +
-        (editable ? '<p class="hint">Tap a reading to correct or retire it.</p>' : ""),
+        (editable ? '<p class="hint">Tap a reading to correct or retire it.</p>' : "") +
+        (can("deleteRecords") ? '<div class="actions"><button type="button" class="btn danger" data-act="delete-session" data-id="' + esc(id) + '">Delete this session and its readings</button></div>' : ""),
       onSubmit: vals => {
         if (!editable) return true;
         const changed = {};
@@ -5507,7 +5620,8 @@
           '<div class="hint">Range at the time: ' + esc(rangeText(rg, t)) + '</div></div>' +
         '<p class="hint">Method: ' + esc(r["Method"] || "—") + ' (change it on the test as a whole).</p>' +
         '<div class="field"><label for="f_rn">Note</label><input type="text" id="f_rn" name="notes" value="' + esc(r["Notes"]) + '"></div>' +
-        '<div class="actions"><button type="button" class="btn ' + (isLive(r) ? "danger" : "") + '" data-retire>' + (isLive(r) ? "Retire this reading" : "Restore this reading") + '</button></div>',
+        '<div class="actions"><button type="button" class="btn ' + (isLive(r) ? "danger" : "") + '" data-retire>' + (isLive(r) ? "Retire this reading" : "Restore this reading") + '</button></div>' +
+        (can("deleteRecords") ? '<div class="actions"><button type="button" class="btn danger" data-act="delete-reading" data-id="' + esc(id) + '">Delete this reading</button></div>' : ""),
       onReady: form => $("[data-retire]", form).addEventListener("click", async () => {
         try {
           await write("retireWaterReading", { id: id, restore: !isLive(r) }, isLive(r) ? "Reading retired" : "Reading restored");
@@ -5550,6 +5664,7 @@
         '<div class="field"><label>Allowed methods</label>' + state.methods.map(m => '<label class="check"><input type="checkbox" name="m:' + m + '"' + (ms.indexOf(m) !== -1 ? " checked" : "") + '> ' + m + '</label>').join("") + '</div>' +
         '<div class="field"><label for="f_to">Order</label><input type="number" id="f_to" name="order" inputmode="numeric" value="' + esc(t["Order"]) + '" placeholder="Blank = end of the list"></div>' +
         '<div class="field"><label for="f_tno">Notes</label><textarea id="f_tno" name="notes">' + esc(t["Notes"]) + '</textarea></div>' +
+        (id && can("deleteRecords") ? '<div class="actions"><button type="button" class="btn danger" data-act="delete-testtype" data-id="' + esc(id) + '">Delete test type</button></div>' : "") +
         (id ? '<div class="actions"><button type="button" class="btn ' + (isLive(t) ? "danger" : "") + '" data-retire>' + (isLive(t) ? "Retire test type" : "Restore test type") + '</button></div>' +
               '<p class="hint">Retired tests disappear from new water tests; past readings stay in the history and charts.</p>' : ""),
       onReady: form => { const b = $("[data-retire]", form); if (b) b.addEventListener("click", async () => {
@@ -5844,7 +5959,8 @@
             .map(o => '<option value="' + o[0] + '"' + ((rec ? noteDueChoice(rec) : dueMonths) === o[0] ? " selected" : "") + '>' + o[1] + '</option>').join("") +
           '</select></div>' +
         '<div class="field" id="n-duedate"' + ((rec ? noteDueChoice(rec) : dueMonths) === "custom" ? "" : " hidden") + '><label for="f_nduedate">Due on</label><input type="date" id="f_nduedate" value="' + esc(rec && rec["Due Date"] ? String(rec["Due Date"]).slice(0, 10) : "") + '"></div>' +
-        (rec && editable ? '<div class="actions"><button type="button" class="btn ' + (isLive(rec) ? "danger" : "") + '" data-retire>' + (isLive(rec) ? "Retire this note" : "Restore this note") + '</button></div>' : ""),
+        (rec && editable ? '<div class="actions"><button type="button" class="btn ' + (isLive(rec) ? "danger" : "") + '" data-retire>' + (isLive(rec) ? "Retire this note" : "Restore this note") + '</button></div>' : "") +
+        (rec && can("deleteRecords") ? '<div class="actions"><button type="button" class="btn danger" data-act="delete-note" data-id="' + esc(id) + '">Delete this note</button></div>' : ""),
       onReady: form => {
         $$("[data-combo]", form).forEach(wireCombo);
         const tankSel = $("#f_ntank", form);
@@ -6034,7 +6150,8 @@
         '<div class="hint" id="wc-volhint" style="margin:-4px 0 12px">' + esc(volHint(tankId, rec ? String(rec["Performed At"]).slice(0, 10) : today())) + '</div>' +
         '<div class="field"><label>Filter cleaning</label><div id="wc-filters" class="check-list">' + filterHtml(tankId) + '</div></div>' +
         '<div class="field"><label for="f_wcnotes">Notes</label><textarea id="f_wcnotes">' + esc(rec ? rec["Notes"] : "") + '</textarea></div>' +
-        (rec && editable ? '<div class="actions"><button type="button" class="btn ' + (isLive(rec) ? "danger" : "") + '" data-retire>' + (isLive(rec) ? "Retire this water change" : "Restore this water change") + '</button></div>' : ""),
+        (rec && editable ? '<div class="actions"><button type="button" class="btn ' + (isLive(rec) ? "danger" : "") + '" data-retire>' + (isLive(rec) ? "Retire this water change" : "Restore this water change") + '</button></div>' : "") +
+        (rec && can("deleteRecords") ? '<div class="actions"><button type="button" class="btn danger" data-act="delete-wc" data-id="' + esc(id) + '">Delete this water change</button></div>' : ""),
       onReady: form => {
         const pct = $("#f_wcpct", form), gal = $("#f_wcgal", form), tankSel = $("#f_wctank", form);
         const when = $("#f_wctime", form);
@@ -6204,6 +6321,13 @@
       case "retire": retireForm(d.type, d.id); break;
       case "add-photo": addPhotoForm(d.type, d.id); break;
       case "delete-record": deleteRecordForm(d.type, d.id); break;
+      case "delete-session": deleteWaterSessionForm(d.id); break;
+      case "delete-reading": deleteWaterReadingForm(d.id); break;
+      case "delete-wc": deleteWaterChangeForm(d.id); break;
+      case "delete-note": deleteMaintNoteForm(d.id); break;
+      case "delete-volume": deleteTankVolumeForm(d.id); break;
+      case "delete-testtype": deleteTestTypeForm(d.id); break;
+      case "delete-user": deleteUserForm(d.id); break;
       case "delete-receipt": deleteReceiptForm(d.id); break;
       case "item-to-tank": itemToTankForm(d.type, d.id); break;
       case "item-upload-receipt": uploadReceiptForm(d.id); break;
@@ -6409,7 +6533,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "77";
+  const APP_VERSION = "78";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });
