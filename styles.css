@@ -493,6 +493,11 @@ a.btn { text-decoration: none; }
 .chips-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .chip-link { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--text); text-decoration: none; font-size: 14px; }
 .card.pad > .sub { color: var(--muted); font-size: 13px; }
+/* Actual water volume: the gallons read big, the rated size stays quiet beside it. */
+.vol-line { font-size: 15px; margin-bottom: 2px; }
+.vol-line .v { font-size: 22px; font-weight: 700; }
+.vol-line .sub { color: var(--muted); font-size: 13px; font-weight: 400; }
+.list-item.retired { opacity: .55; }
 /* Water test entry table */
 .wt-top { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .wt-top .field select { width: 100%; }

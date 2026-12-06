@@ -71,15 +71,19 @@ function apiCanCorrectBy_(user, who) {
    return apiCan_(user, "allTanks") || (!!who && who === apiWho_(user));
 }
 
-// Percentage and gallons: either may be given; the other is filled in
-// from the tank's Volume (gal) when it's known.
-function apiWaterChangeAmounts_(tank, pctIn, galIn) {
+// Percentage and gallons: either may be given; the other is filled in from what
+// the tank actually HOLDS on the day of the change (Volumes.gs), not its rated
+// size. A rated 80 that really holds 72 made every percentage here read low.
+// `when` is the date the change was performed, so a back-dated entry is worked
+// out against the volume that was true then rather than the volume today.
+function apiWaterChangeAmounts_(tankId, pctIn, galIn, when) {
    const blank = v => v === undefined || v === null || String(v).trim() === "";
    let pct = blank(pctIn) ? "" : apiNumber_(pctIn, "Percentage");
    let gal = blank(galIn) ? "" : apiNumber_(galIn, "Gallons");
    if (pct !== "" && (pct <= 0 || pct > 100)) throw apiError_("INVALID", "Percentage must be between 0 and 100.");
    if (gal !== "" && gal <= 0) throw apiError_("INVALID", "Gallons must be more than 0.");
-   const vol = Number(String(tank["Volume (gal)"] || "").replace(/,/g, ""));
+   // Falls back to the rated size, and says which it used, when no volume is recorded.
+   const vol = apiTankVolumeOn_(tankId, when || new Date()).gallons;
    if (vol > 0) {
       if (pct !== "" && gal === "") gal = Math.round(vol * pct / 10) / 10;
       else if (gal !== "" && pct === "") pct = Math.round(gal / vol * 1000) / 10;
@@ -109,7 +113,7 @@ function apiLogWaterChange_(req, user) {
    const tank = apiFindById_("tanks", tankId);
    if (!tank) throw apiError_("INVALID", "Choose a tank.");
    if (!apiCanLogTank_(user, tankId)) throw apiError_("FORBIDDEN", "You can't log maintenance for that tank.");
-   const amt = apiWaterChangeAmounts_(tank, req.percentage, req.gallons);
+   const amt = apiWaterChangeAmounts_(tankId, req.percentage, req.gallons, req.performedAt);
    const filters = apiCleanFilters_(tankId, req.filters);
    const tabs = apiEnsureMaintTabs_();
    const id = apiNextSeqId_(apiReadSheetRows_(tabs.waterChanges, "Water Change ID"), "Water Change ID", "WC-");
@@ -139,8 +143,10 @@ function apiUpdateWaterChange_(req, user) {
    const values = {};
    if ("performedAt" in v) values["Performed At"] = apiParseDateTime_(v.performedAt);
    if ("percentage" in v || "gallons" in v) {
-      const tank = apiFindById_("tanks", row["Tank ID"]) || {};
-      const amt = apiWaterChangeAmounts_(tank, "percentage" in v ? v.percentage : row["Percentage"], "gallons" in v ? v.gallons : row["Gallons"]);
+      // The date the change happened decides the volume, so an edit that moves the
+      // date re-reads against the volume in effect on the NEW date.
+      const when = "performedAt" in v ? v.performedAt : row["Performed At"];
+      const amt = apiWaterChangeAmounts_(row["Tank ID"], "percentage" in v ? v.percentage : row["Percentage"], "gallons" in v ? v.gallons : row["Gallons"], when);
       values["Percentage"] = amt.pct; values["Gallons"] = amt.gal;
    }
    if ("filters" in v) {

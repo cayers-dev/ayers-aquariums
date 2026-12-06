@@ -494,6 +494,8 @@
     state.priceItems = r.priceItems || [];
     state.lookups = r.lookups || [];
     state.receiptLines = r.receiptLines || [];
+    state.tankVolumes = r.tankVolumes || [];
+    state.tankVolumeHows = r.tankVolumeHows || [];
     state.treatments = r.treatments || [];
     state.treatmentDoses = r.treatmentDoses || [];
     state.doseUnits = r.doseUnits || [];
@@ -695,6 +697,7 @@
       case "roles": view = isAdmin() ? viewRoles() : viewHome(); break;
       case "changelog": view = isAdmin() ? viewChangeLog() : viewHome(); break;
       case "tanktests": view = route.args[0] ? viewTankTests(route.args[0]) : viewTanks(); break;
+      case "tankvolumes": view = route.args[0] ? viewTankVolumes(route.args[0]) : viewTanks(); break;
       case "lists": view = can("manageLists") ? viewLists() : viewHome(); break;
       case "wish": view = route.args[0] ? viewWish(route.args[0]) : viewWishlist(); break;
       case "account": view = viewAccount(); break;
@@ -2408,7 +2411,7 @@
       title: t["Tank Name"], back: true,
       after: stickHero,
       html: hero + photosSection("tanks", t) + group("species", "Livestock") + group("equipment", "Equipment") + group("plants", "Plants") + group("foods", "Food") +
-            wishSection(id) + waterSection(id) + maintSection(id) + tankNotesSection(id) + (state.hasTreatments ? treatmentSection(id, { showPast: true }) : "") + paramsHtml + receiptsSection(id) + detailsSection("tanks", t, "Tank details") + removedHtml
+            wishSection(id) + volumeSection(id) + waterSection(id) + maintSection(id) + tankNotesSection(id) + (state.hasTreatments ? treatmentSection(id, { showPast: true }) : "") + paramsHtml + receiptsSection(id) + detailsSection("tanks", t, "Tank details") + removedHtml
     };
   }
 
@@ -5173,6 +5176,113 @@
     };
   }
 
+  // Admins anywhere, editors and data entry in their own tanks. A viewer can log
+  // a test but not reshape a tank, which matches the server's workInTanks rule.
+  const canSetVolume = id => can("allTanks") || (can("workInTanks") && state.me && state.me.tanks.indexOf(id) !== -1);
+
+  // Rated size, what it actually holds, and the way in to the history.
+  function volumeSection(tankId) {
+    const v = tankVolumeOn(tankId);
+    const rows = tankVolumeRows(tankId);
+    const line = v.source === "actual"
+      ? '<span class="v">' + esc(fmtNum(v.gallons)) + ' gal</span> of water'
+        + (v.rated ? ' <span class="sub">· ' + esc(fmtNum(v.rated)) + ' gal rated</span>' : "")
+      : v.source === "rated"
+        ? '<span class="v">' + esc(fmtNum(v.rated)) + ' gal</span> rated <span class="sub">· actual water volume not set</span>'
+        : '<span class="sub">No volume set</span>';
+    return '<div class="section"><div class="section-head"><h3>Water volume</h3>' +
+      (rows.length ? '<a class="btn small" href="#/tankvolumes/' + encodeURIComponent(tankId) + '">History</a>' : "") +
+      '</div><div class="card pad">' +
+      '<div class="vol-line">' + line + '</div>' +
+      (v.effectiveFrom ? '<div class="sub">Since ' + esc(fmtDate(v.effectiveFrom)) + '</div>'
+                       : '<div class="sub">Substrate, rocks and wood displace water, so the real figure is lower than rated. It is what dosing and water change percentages use.</div>') +
+      (canSetVolume(tankId) ? '<div class="actions"><button class="btn' + (v.source === "actual" ? "" : " primary") + '" data-act="set-volume" data-tank="' + esc(tankId) + '">' + ICONS.plus + (v.source === "actual" ? "Record a change" : "Set actual volume") + '</button></div>' : "") +
+      '</div></div>';
+  }
+
+  // One row of the volume history, with the change from the entry before it.
+  function volumeRow(v, prev) {
+    const gal = num(v["Actual Volume (gal)"]);
+    const before = prev ? num(prev["Actual Volume (gal)"]) : null;
+    const delta = before !== null && gal !== null ? Math.round((gal - before) * 10) / 10 : null;
+    const retired = v["Status"] === "Retired";
+    return '<div class="list-item' + (retired ? " retired" : "") + '" data-act="volume-entry" data-id="' + esc(v["Volume ID"]) + '"><div class="body">' +
+      '<div class="title">' + esc(fmtNum(gal) + " gal") +
+        (delta !== null && delta !== 0 ? ' <span class="sub">' + (delta > 0 ? "+" : "") + esc(fmtNum(delta)) + ' gal</span>' : "") +
+        (retired ? ' <span class="sub">· retired</span>' : "") + '</div>' +
+      '<div class="sub">' + esc([fmtDate(String(v["Effective From"]).slice(0, 10)), v["How"], v["Reason"],
+                                 personName(v["Recorded By"])].filter(Boolean).join(" · ")) + '</div></div></div>';
+  }
+
+  // Every volume ever recorded for one tank, newest first.
+  function viewTankVolumes(tankId) {
+    const all = tankVolumeRows(tankId).concat(
+      (state.tankVolumes || []).filter(v => v["Tank ID"] === tankId && v["Status"] === "Retired"));
+    const rated = tankRated(tankId);
+    return {
+      title: "Water volume · " + tankName(tankId), back: true,
+      html: '<div class="actions" style="margin:0 0 12px">' +
+          (canSetVolume(tankId) ? '<button class="btn primary" data-act="set-volume" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'Record a change</button>' : "") + '</div>' +
+        '<div class="card list">' + (all.map((v, i) => volumeRow(v, all[i + 1])).join("") || '<div class="empty">No volumes recorded yet.</div>') + '</div>' +
+        (rated ? '<p class="hint">Rated size is ' + esc(fmtNum(rated)) + ' gal. Water changes and dosing use the volume in effect on the day, so older entries keep the figure that was true then.</p>' : "")
+    };
+  }
+
+  // A mistyped entry is retired, never deleted, so the history stays honest.
+  // Retiring one changes what every later water change and dose reads, so it asks first.
+  async function volumeEntry(id) {
+    const v = (state.tankVolumes || []).find(x => x["Volume ID"] === id);
+    if (!v) return;
+    if (!canSetVolume(v["Tank ID"])) return;
+    const retired = v["Status"] === "Retired";
+    const ok = await confirmSheet({
+      title: fmtNum(v["Actual Volume (gal)"]) + " gal · " + fmtDate(String(v["Effective From"]).slice(0, 10)),
+      body: '<p>' + esc([v["How"], v["Reason"], v["Notes"], "Recorded by " + personName(v["Recorded By"])].filter(Boolean).join(" · ")) + '</p>' +
+        '<p class="hint">' + (retired
+          ? "Restoring this puts it back in effect from its date."
+          : "Retiring this drops it out of the history. Anything on or after its date falls back to the entry before it.") + '</p>',
+      yes: retired ? "Restore" : "Retire",
+      no: "Close"
+    });
+    if (!ok) return;
+    try { await write("retireTankVolume", { id: id, restore: retired }, retired ? "Entry restored" : "Entry retired"); }
+    catch (err) { toast(err.message, true); }
+  }
+
+  // Record what the tank holds now, or correct a past entry.
+  function volumeForm(tankId) {
+    const v = tankVolumeOn(tankId);
+    const rated = tankRated(tankId);
+    const hows = state.tankVolumeHows && state.tankVolumeHows.length ? state.tankVolumeHows : ["Estimated", "Measured on refill", "Calculated"];
+    openSheet({
+      title: "Water volume · " + tankName(tankId),
+      submitLabel: "Save volume",
+      body:
+        '<div class="field"><label for="f_tvfrom">True from</label><input type="date" id="f_tvfrom" value="' + esc(today()) + '" max="' + esc(today()) + '"></div>' +
+        '<div class="hint" style="margin:-4px 0 12px">Back-date this if the tank changed a while ago — entries before this date keep the volume they had.</div>' +
+        '<div class="field"><label for="f_tvgal">Actual water volume</label><div class="suffix-wrap"><input type="text" inputmode="decimal" id="f_tvgal" autocomplete="off" value="' + esc(v.source === "actual" ? fmtNum(v.gallons) : "") + '"><span>gal</span></div></div>' +
+        (rated ? '<div class="hint" style="margin:-4px 0 12px">Rated size is ' + esc(fmtNum(rated)) + ' gal. Subtract what the substrate, rocks, wood and plants displace.</div>' : "") +
+        '<div class="field"><label for="f_tvhow">How you got the number</label><select id="f_tvhow">' +
+          hows.map(h => '<option value="' + esc(h) + '">' + esc(h) + '</option>').join("") + '</select></div>' +
+        '<div class="field"><label for="f_tvreason">What changed</label><input type="text" id="f_tvreason" autocomplete="off" placeholder="Rescape — added spiderwood and 10 lb seiryu"></div>' +
+        '<div class="field"><label for="f_tvnotes">Notes</label><textarea id="f_tvnotes" rows="2"></textarea></div>',
+      onSubmit: async (vals, form) => {
+        const gal = $("#f_tvgal", form).value.trim();
+        if (num(gal) === null) throw new Error("Actual volume must be a number.");
+        if (num(gal) <= 0) throw new Error("Actual volume must be more than 0.");
+        if (rated && num(gal) > rated) throw new Error("That's more than the tank's rated " + fmtNum(rated) + " gal. Check the number.");
+        const from = $("#f_tvfrom", form).value;
+        if (!from) throw new Error("Say what date this volume became true.");
+        return write("addTankVolume", {
+          tankId: tankId, effectiveFrom: from, gallons: gal,
+          how: $("#f_tvhow", form).value,
+          reason: $("#f_tvreason", form).value,
+          notes: $("#f_tvnotes", form).value
+        }, "Volume saved");
+      }
+    });
+  }
+
   function waterSection(tankId) {
     const types = activeTypes();
     const latest = types.map(t => { const p = readings(tankId, t["Test Type ID"], true); return p.length ? { t: t, r: p[p.length - 1] } : null; }).filter(Boolean);
@@ -5446,7 +5556,34 @@
   // Maintenance (water changes for now; more types later)
   // ------------------------------------------------------------------
   const canCorrectBy = who => can("allTanks") || (state.me && !!who && who === state.me.id);
-  const tankVolume = id => { const t = findRec("tanks", id); return t ? num(t["Volume (gal)"]) : null; };
+
+  // The tank's RATED size from the Tanks tab - the glass box, not the water in it.
+  const tankRated = id => { const t = findRec("tanks", id); return t ? num(t["Volume (gal)"]) : null; };
+
+  // Every recorded volume for a tank, newest effective date first, retired ones dropped.
+  function tankVolumeRows(tankId) {
+    return (state.tankVolumes || [])
+      .filter(v => v["Tank ID"] === tankId && v["Status"] !== "Retired" && v["Effective From"])
+      .sort((a, b) => String(b["Effective From"]).localeCompare(String(a["Effective From"])));
+  }
+
+  // What the tank actually held on a date (yyyy-MM-dd; defaults to today).
+  // Mirrors apiTankVolumeOn_ on the server so both ends agree on the number.
+  // source: "actual" a volume was recorded by then, "rated" falling back to the
+  // rated size, "none" no number at all.
+  function tankVolumeOn(tankId, when) {
+    const rated = tankRated(tankId);
+    const day = String(when || today()).slice(0, 10);
+    const hit = tankVolumeRows(tankId).find(v => String(v["Effective From"]).slice(0, 10) <= day);
+    const gal = hit ? num(hit["Actual Volume (gal)"]) : null;
+    if (!hit || gal === null || gal <= 0) {
+      return { gallons: rated, rated: rated, effectiveFrom: "", source: rated ? "rated" : "none" };
+    }
+    return { gallons: gal, rated: rated, effectiveFrom: String(hit["Effective From"]).slice(0, 10), source: "actual" };
+  }
+
+  // The number the water change and dosing maths use.
+  const tankVolume = (id, when) => tankVolumeOn(id, when).gallons;
   function equipLabel(id) {
     const r = findRec("equipment", id);
     return id + (r ? " " + TYPES.equipment.title(r) : "");
@@ -5725,7 +5862,14 @@
       if (!ids.length) return '<div class="hint">No filters are assigned to this tank. Add one under Equipment on the tank page.</div>';
       return ids.map(x => '<label class="check"><input type="checkbox" class="wc-filter" value="' + esc(x) + '"' + (had.indexOf(x) !== -1 ? " checked" : "") + '> ' + esc(equipLabel(x)) + '</label>').join("");
     };
-    const volHint = tank => { const v = tankVolume(tank); return v ? "Tank volume " + fmtNum(v) + " gal — fill in either box and the other is worked out." : "This tank has no Volume (gal) set, so fill in both boxes."; };
+    // Says which number the percentage is being worked out against, so a figure
+    // based on the rated size rather than the real water volume is never a surprise.
+    const volHint = (tank, when) => {
+      const v = tankVolumeOn(tank, when);
+      if (v.source === "actual") return "Holds " + fmtNum(v.gallons) + " gal of water — fill in either box and the other is worked out.";
+      if (v.source === "rated") return "Using the rated " + fmtNum(v.rated) + " gal — no actual water volume recorded for this tank yet.";
+      return "This tank has no volume set, so fill in both boxes.";
+    };
     const editable = !rec || canCorrectBy(rec["Performed By"]);
     openSheet({
       title: rec ? "Water change · " + tankName(tankId) : "Log water change",
@@ -5738,25 +5882,32 @@
           '<div class="field"><label for="f_wcpct">Percentage</label><div class="suffix-wrap"><input type="text" inputmode="decimal" id="f_wcpct" autocomplete="off" value="' + esc(rec && rec["Percentage"] !== "" ? fmtNum(rec["Percentage"]) : "") + '"><span>%</span></div></div>' +
           '<div class="field"><label for="f_wcgal">Gallons</label><div class="suffix-wrap"><input type="text" inputmode="decimal" id="f_wcgal" autocomplete="off" value="' + esc(rec && rec["Gallons"] !== "" ? fmtNum(rec["Gallons"]) : "") + '"><span>gal</span></div></div>' +
         '</div>' +
-        '<div class="hint" id="wc-volhint" style="margin:-4px 0 12px">' + esc(volHint(tankId)) + '</div>' +
+        '<div class="hint" id="wc-volhint" style="margin:-4px 0 12px">' + esc(volHint(tankId, rec ? String(rec["Performed At"]).slice(0, 10) : today())) + '</div>' +
         '<div class="field"><label>Filter cleaning</label><div id="wc-filters" class="check-list">' + filterHtml(tankId) + '</div></div>' +
         '<div class="field"><label for="f_wcnotes">Notes</label><textarea id="f_wcnotes">' + esc(rec ? rec["Notes"] : "") + '</textarea></div>' +
         (rec && editable ? '<div class="actions"><button type="button" class="btn ' + (isLive(rec) ? "danger" : "") + '" data-retire>' + (isLive(rec) ? "Retire this water change" : "Restore this water change") + '</button></div>' : ""),
       onReady: form => {
         const pct = $("#f_wcpct", form), gal = $("#f_wcgal", form), tankSel = $("#f_wctank", form);
+        const when = $("#f_wctime", form);
         const cur = () => tankSel ? tankSel.value : tankId;
+        // The volume that was true on the day of the change, not the volume today,
+        // so a back-dated entry works out against the right number.
+        const curWhen = () => (when && when.value ? when.value.slice(0, 10) : today());
         let driver = null;   // which box the person typed in last
         const fill = () => {
-          const v = tankVolume(cur());
+          const v = tankVolume(cur(), curWhen());
           if (!v || !driver) return;
           if (driver === "pct") { const p = num(pct.value); gal.value = p === null ? "" : String(Math.round(v * p / 10) / 10); }
           else { const g = num(gal.value); pct.value = g === null ? "" : String(Math.round(g / v * 1000) / 10); }
         };
+        const refreshHint = () => { $("#wc-volhint", form).textContent = volHint(cur(), curWhen()); };
         pct.addEventListener("input", () => { driver = "pct"; fill(); });
         gal.addEventListener("input", () => { driver = "gal"; fill(); });
+        // Moving the date can move the volume, so the hint and the maths follow it.
+        if (when) when.addEventListener("change", () => { refreshHint(); fill(); });
         if (tankSel) tankSel.addEventListener("change", () => {
           $("#wc-filters", form).innerHTML = filterHtml(tankSel.value);
-          $("#wc-volhint", form).textContent = volHint(tankSel.value);
+          refreshHint();
           fill();
         });
         const rb = $("[data-retire]", form);
@@ -5914,6 +6065,8 @@
       case "log-more": loadChangeLog(false); break;
       case "edit-role": roleForm(d.role); break;
       case "log-water": logWaterForm(d.tank); break;
+      case "set-volume": volumeForm(d.tank); break;
+      case "volume-entry": volumeEntry(d.id); break;
       case "log-wc": e.stopPropagation(); waterChangeForm(d.tank); break;
       case "toggle-list": {
         const o = state.openLists || (state.openLists = {});
@@ -6100,7 +6253,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "73";
+  const APP_VERSION = "74";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });

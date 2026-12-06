@@ -180,6 +180,9 @@ function apiRoute_(req, user) {
       case "updateMaintNote":     return apiWrite_(() => apiUpdateMaintNote_(req, user));
       case "retireMaintNote":     return apiWrite_(() => apiRetireMaintNote_(req, user));
       case "updateWaterChange":   return apiWrite_(() => apiUpdateWaterChange_(req, user));
+      // Actual water volume (Volumes.gs)
+      case "addTankVolume":       return apiWrite_(() => apiAddTankVolume_(req, user));
+      case "retireTankVolume":    return apiWrite_(() => apiRetireTankVolume_(req, user));
       case "retireWaterChange":   return apiWrite_(() => apiRetireWaterChange_(req, user));
       // AI helper (Ai.gs)
       case "aiFill":              aiSetCancelId_(req); return apiAiFill_(req, user);
@@ -372,6 +375,7 @@ function apiBootstrap_(user) {
    Object.assign(out, apiLookupsBootstrap_(user));
    Object.assign(out, apiReceiptLinesBootstrap_(user));
    Object.assign(out, apiTreatmentsBootstrap_(lists));
+   Object.assign(out, apiVolumesBootstrap_(user));
    if (!apiCan_(user, "allTanks")) apiLimitToAssignedTanks_(out, user);
    API_GRID = null;
    return out;
