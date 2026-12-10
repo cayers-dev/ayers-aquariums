@@ -498,6 +498,8 @@
     state.quarantine = r.quarantine || [];
     state.quarantineOutcomes = r.quarantineOutcomes || [];
     state.quarantineTreatments = r.quarantineTreatments || [];
+    state.quarantineObservations = r.quarantineObservations || [];
+    state.quarantineAppetites = r.quarantineAppetites || [];
     state.quarantineReasons = r.quarantineReasons || [];
     state.quarantineDispositions = r.quarantineDispositions || [];
     state.quarantineDefaults = r.quarantineDefaults || { tankId: "TK-11", days: 14 };
@@ -5469,6 +5471,18 @@
   const qtCourses = stayId => qtLinks(stayId)
     .map(x => ({ link: x, trt: findTreatment(x["Treatment ID"]) }))
     .filter(c => !!c.trt);
+  // The watching is the record. Newest first, which is the order you read it in.
+  const qtObs = stayId => (state.quarantineObservations || [])
+    .filter(o => o["Quarantine ID"] === stayId && o["Status"] !== "Retired")
+    .sort((a, b) => String(b["Observed On"]).localeCompare(String(a["Observed On"])));
+  const qtIsConcern = o => o["Concern"] === true || String(o["Concern"]).toLowerCase() === "true";
+  // Days since anything was written down, or null when nothing has been.
+  const qtLastSeen = stayId => {
+    const o = qtObs(stayId)[0];
+    if (!o) return null;
+    return Math.round((midnight(new Date()) - midnight(parseDT(String(o["Observed On"]).slice(0, 10)))) / 864e5);
+  };
+
   // The other open stays a course is also meant for — what makes a dose change
   // here reach further than the fish on this screen.
   const qtStaysOn = (trtId, exceptStayId) => (state.quarantineTreatments || [])
@@ -5504,10 +5518,13 @@
   function qtRow(q) {
     const left = qtLeft(q);
     const over = (qtDaysLeft(q) || 0) < 0 && q["Stay Status"] !== "Closed";
+    // A flagged day is no use buried one screen down, so it shows on the tank.
+    const worry = q["Stay Status"] !== "Closed" && qtObs(q["Quarantine ID"]).some(qtIsConcern);
     return '<div class="list-item" data-act="qt-open" data-id="' + esc(q["Quarantine ID"]) + '"><div class="body">' +
       '<div class="title">' + esc((num(q["Count"]) || 0) + " \u00d7 " + speciesName(q["Species ID"])) +
         (q["Stay Status"] === "Closed" ? ' <span class="sub">\u00b7 closed</span>'
-          : ' <span class="pill' + (over ? " warn" : "") + '">' + esc(qtDueText(q)) + '</span>') + '</div>' +
+          : ' <span class="pill' + (over ? " warn" : "") + '">' + esc(qtDueText(q)) + '</span>') +
+        (worry ? ' <span class="pill warn">Concern</span>' : "") + '</div>' +
       '<div class="sub">' + esc([q["Quarantine ID"], q["Reason"],
           "in since " + fmtDate(String(q["Start Date"]).slice(0, 10)),
           q["Stay Status"] === "Closed" ? "" : left + " still in"].filter(Boolean).join(" \u00b7 ")) + '</div></div></div>';
@@ -5544,6 +5561,7 @@
           line("Source", q["Source"] || (q["From Tank ID"] ? tankName(q["From Tank ID"]) : "")) +
           line("Notes", q["Notes"]) +
         '</div>' +
+        qtObsBlock(q, mayEdit) +
         qtCourseBlock(q, mayEdit) +
         (outs.length
           ? '<h4 style="margin:16px 0 6px">How it ended</h4><div class="card list">' +
@@ -5557,6 +5575,80 @@
     });
   }
 
+
+  // What you saw, day by day. A quarantine is a period of watching, so this is
+  // the part you reread before deciding they are well enough to come out.
+  function qtObsBlock(q, mayEdit) {
+    const stayId = q["Quarantine ID"];
+    const obs = qtObs(stayId);
+    const open = q["Stay Status"] !== "Closed";
+    const since = qtLastSeen(stayId);
+    const row = o => '<div class="list-item">' +
+      '<div class="body">' +
+        '<div class="title">' + esc(fmtDate(String(o["Observed On"]).slice(0, 10))) +
+          (o["Appetite"] ? ' <span class="sub">· ' + esc(o["Appetite"]) + '</span>' : "") +
+          (qtIsConcern(o) ? ' <span class="pill warn">Concern</span>' : "") + '</div>' +
+        (o["Notes"] ? '<div class="sub">' + esc(o["Notes"]) + '</div>' : "") +
+      '</div>' +
+      (mayEdit ? '<button type="button" class="btn danger small" data-act="qt-obs-undo" data-id="' + esc(o["Observation ID"]) + '">Remove</button>' : "") +
+      '</div>';
+    // Only worth nagging about while they are still in. A closed stay is history.
+    const gap = open && since !== null && since >= 3
+      ? '<div class="hint">Nothing written down for ' + since + ' days.</div>'
+      : (open && since === null ? '<div class="hint">Nothing written down yet.</div>' : "");
+    return '<h4 style="margin:16px 0 6px">What you saw</h4>' +
+      (obs.length ? '<div class="card list">' + obs.map(row).join("") + '</div>'
+                  : '<div class="card pad"><div class="sub">No observations yet.</div></div>') +
+      gap +
+      (mayEdit && open
+        ? '<div style="margin:8px 0 4px"><button type="button" class="btn small" data-act="qt-obs" data-id="' + esc(stayId) + '">Add what you saw</button></div>'
+        : "");
+  }
+
+  // One day's note. Appetite is the thing worth asking for every time, because
+  // a fish going off its food is usually the first sign of anything.
+  function qtObsForm(stayId) {
+    const q = (state.quarantine || []).find(x => x["Quarantine ID"] === stayId);
+    if (!q) return;
+    const appetites = (state.quarantineAppetites || []).length
+      ? state.quarantineAppetites : ["Eating well", "Picking", "Not eating", "Not fed"];
+    openSheet({
+      title: "What you saw",
+      submitLabel: "Save",
+      body:
+        '<p class="hint">' + esc(qtLeft(q) + " " + speciesName(q["Species ID"]) + " in " + tankName(q["Tank ID"])) + '</p>' +
+        '<div class="field"><label for="f_qnwhen">Day</label><input type="date" id="f_qnwhen" value="' + esc(today()) + '"></div>' +
+        '<div class="field"><label for="f_qnapp">Appetite</label><select id="f_qnapp">' +
+          '<option value="">— not noted —</option>' +
+          appetites.map(a => '<option value="' + esc(a) + '">' + esc(a) + '</option>').join("") + '</select></div>' +
+        '<div class="field"><label for="f_qnnotes">Notes</label><textarea id="f_qnnotes" rows="3" placeholder="Clamped fins on the smallest one"></textarea></div>' +
+        '<label class="check"><input type="checkbox" id="f_qnconcern"> <span>Flag this as a concern</span></label>' +
+        '<div class="hint">Flagged days are the ones worth rereading before you let them out.</div>',
+      onSubmit: async (vals, form) => {
+        const appetite = $("#f_qnapp", form).value;
+        const notes = $("#f_qnnotes", form).value.trim();
+        const concern = $("#f_qnconcern", form).checked;
+        if (!appetite && !notes && !concern) throw new Error("Add an appetite, a note, or flag a concern.");
+        return write("addQuarantineObservation", {
+          quarantineId: stayId, observedOn: $("#f_qnwhen", form).value,
+          appetite: appetite, notes: notes, concern: concern
+        }, "Saved");
+      }
+    });
+  }
+
+  async function qtObsUndo(id) {
+    const o = (state.quarantineObservations || []).find(x => x["Observation ID"] === id);
+    if (!o) return;
+    const ok = await confirmSheet({
+      title: "Remove this observation",
+      body: '<p>Take back what you wrote for <b>' + esc(fmtDate(String(o["Observed On"]).slice(0, 10))) + '</b>?</p>' +
+            '<p class="sub">It stops showing in the log. Nothing else changes.</p>',
+      yes: "Remove", no: "Keep it"
+    });
+    if (!ok) return;
+    await write("retireQuarantineObservation", { id: id }, "Removed");
+  }
 
   // The courses dosing this stay's water. The wording keeps saying "the tank",
   // because that is what is actually being medicated.
@@ -5748,18 +5840,21 @@
           movedTo: d === MOVED_TO ? $("#f_qotank", form).value : "",
           happenedOn: $("#f_qowhen", form).value, notes: $("#f_qonotes", form).value
         }, res => {
+          const medName = c => { const m = findRec("medications", c.productId); return m ? TYPES.medications.title(m) : c.id; };
           // The stay is over; the tank's water is still being dosed. Say so,
           // because that is the moment the course is easiest to forget about.
-          const left = (res && res.coursesLeftRunning) || [];
-          if (!left.length) return "Recorded";
-          const names = left.map(c => {
-            const m = findRec("medications", c.productId);
-            return m ? TYPES.medications.title(m) : c.id;
-          }).join(", ");
-          const only = left.every(c => c.onlyStay);
-          return "Recorded. " + names + (left.length > 1 ? " are" : " is") + " still dosing " +
-                 tankName(q["Tank ID"]) +
-                 (only ? " — stop the course if it was only for these fish." : ".");
+          const running = (res && res.coursesLeftRunning) || [];
+          const bits = [];
+          if (running.length) {
+            bits.push(running.map(medName).join(", ") + (running.length > 1 ? " are" : " is") +
+                      " still dosing " + tankName(q["Tank ID"]) +
+                      (running.every(c => c.onlyStay) ? " — stop the course if it was only for these fish" : ""));
+          }
+          // Carbon pulled for a course is the easiest thing to leave out for months.
+          const carbon = (res && res.carbonToReplace) || [];
+          const done = carbon.filter(c => !c.stillRunning);
+          if (done.length) bits.push("Carbon came out for " + done.map(medName).join(", ") + " — put it back");
+          return bits.length ? "Recorded. " + bits.join(". ") + "." : "Recorded";
         });
       }
     });
@@ -6721,6 +6816,8 @@
       case "qt-open": qtStaySheet(d.id); break;
       case "qt-undo": qtUndoOutcome(d.id); break;
       case "qt-attach": closeAllSheets(); qtAttachForm(d.id); break;
+      case "qt-obs": closeAllSheets(); qtObsForm(d.id); break;
+      case "qt-obs-undo": qtObsUndo(d.id); break;
       case "qt-unlink": qtUnlink(d.id); break;
       case "qt-newtrt": {
         // A new course belongs to the tank, so it opens the tank's own form;
@@ -6917,7 +7014,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "82";
+  const APP_VERSION = "83";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });

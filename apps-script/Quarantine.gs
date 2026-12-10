@@ -57,6 +57,20 @@ const QX_CONFIG = {
    formats: { "D2:D": "m/d/yyyy h:mm am/pm" }
 };
 
+// What you saw on a given day. The point of a quarantine is watching, so the
+// watching is the record: an appetite, anything worth noting, and a flag for
+// the days that worried you - those are what you reread before letting fish out.
+const QN_CONFIG = {
+   sheetName: "Quarantine Observations",
+   prefix: "QN-",
+   headers: ["Observation ID", "Quarantine ID", "Observed On", "Appetite", "Concern",
+             "Notes", "Recorded By", "Recorded At", "Status"],
+   widths: { 6: 320 },
+   formats: { "C2:C": "m/d/yyyy", "H2:H": "m/d/yyyy h:mm am/pm" },
+   appetiteList: "Quarantine Appetite",
+   appetites: ["Eating well", "Picking", "Not eating", "Not fed"]
+};
+
 
 // ------------------------------------------------------------
 // Tabs and lists
@@ -74,12 +88,17 @@ function apiQuarantineTreatmentsSheet_() {
    return apiPriceTab_(QX_CONFIG.sheetName, QX_CONFIG.headers, QX_CONFIG.widths, QX_CONFIG.formats);
 }
 
+function apiObservationsSheet_() {
+   return apiPriceTab_(QN_CONFIG.sheetName, QN_CONFIG.headers, QN_CONFIG.widths, QN_CONFIG.formats);
+}
+
 // Puts the starting options on the Lookups tab, only where that list is empty,
 // so anything renamed or retired in the app is left alone.
 function apiSeedQuarantineLists_() {
    const have = apiReadLookups_();
    const system = { id: "", email: "", name: "Setup", role: "Admin", tanks: [] };
-   [[QT_CONFIG.reasonList, QT_CONFIG.reasons], [QT_CONFIG.dispositionList, QT_CONFIG.dispositions]]
+   [[QT_CONFIG.reasonList, QT_CONFIG.reasons], [QT_CONFIG.dispositionList, QT_CONFIG.dispositions],
+    [QN_CONFIG.appetiteList, QN_CONFIG.appetites]]
       .forEach(function (pair) {
          if (have.some(function (r) { return r.type === pair[0]; })) return;
          pair[1].forEach(function (v) { apiEnsureLookupValue_(pair[0], v, system); });
@@ -109,6 +128,10 @@ function apiReadQuarantineTreatments_() {
    return apiReadPriceTab_(QX_CONFIG.sheetName, "Link ID");
 }
 
+function apiReadObservations_() {
+   return apiReadPriceTab_(QN_CONFIG.sheetName, "Observation ID");
+}
+
 // The live links for one course. Used to warn that a dose change reaches more
 // than the stay in front of you, and that ending a stay leaves the course running.
 function apiTreatmentStays_(treatmentId, links, stays) {
@@ -133,6 +156,8 @@ function apiQuarantineBootstrap_(user) {
       quarantine: apiReadQuarantine_(),
       quarantineOutcomes: apiReadOutcomes_(),
       quarantineTreatments: apiReadQuarantineTreatments_(),
+      quarantineObservations: apiReadObservations_(),
+      quarantineAppetites: apiQuarantineOptions_(QN_CONFIG.appetiteList, QN_CONFIG.appetites),
       quarantineReasons: apiQuarantineOptions_(QT_CONFIG.reasonList, QT_CONFIG.reasons),
       quarantineDispositions: apiQuarantineOptions_(QT_CONFIG.dispositionList, QT_CONFIG.dispositions),
       quarantineDefaults: { tankId: QT_CONFIG.defaultTank, days: QT_CONFIG.defaultDays }
@@ -288,7 +313,27 @@ function apiAddQuarantineOutcome_(req, user) {
             remaining: Math.max(total - nowDone, 0),
             // Closing a stay never stops a course: the tank is still being dosed,
             // and often still holds other fish. The screen says so instead.
-            coursesLeftRunning: closed ? apiStayCourses_(stay) : [] };
+            coursesLeftRunning: closed ? apiStayCourses_(stay) : [],
+            carbonToReplace: closed ? apiStayCarbon_(stay) : [] };
+}
+
+// Courses on this stay that had you pull the carbon out. Carbon stays out for
+// the whole course and is the easiest thing in the hobby to leave out for
+// months, so closing a stay is the moment to say it.
+function apiStayCarbon_(stay) {
+   const links = apiReadQuarantineTreatments_().filter(function (x) {
+      return x["Quarantine ID"] === stay["Quarantine ID"] && x["Status"] !== "Retired";
+   });
+   if (!links.length) return [];
+   const courses = apiReadPriceTab_(TRT_CONFIG.sheetName, "Treatment ID");
+   // Any linked course, finished or still going: a course that ended last week
+   // is exactly the one whose carbon is still sitting on the bench.
+   return links.map(function (x) {
+      const c = courses.filter(function (t) { return t["Treatment ID"] === x["Treatment ID"]; })[0];
+      if (!c || c["Remove Carbon"] !== true) return null;
+      return { id: c["Treatment ID"], productId: c["Product ID"], tankId: c["Tank ID"],
+               stillRunning: c["Status"] === "Active" };
+   }).filter(function (c) { return !!c; });
 }
 
 // The courses attached to a stay that are still active, and whether each one is
@@ -431,6 +476,57 @@ function apiUnlinkQuarantineTreatment_(req, user) {
            rec["Treatment ID"] + " detached from " + rec["Quarantine ID"] + "; the course is still running");
    apiWriteChanges_(sheet, rec._row, rec, { "Status": "Retired" });
    return { id: rec["Link ID"], treatmentId: rec["Treatment ID"] };
+}
+
+// ------------------------------------------------------------
+// The observation log
+// req: { quarantineId, observedOn, appetite, concern, notes }
+// ------------------------------------------------------------
+
+function apiAddObservation_(req, user) {
+   const stayId = String(req.quarantineId || "").trim();
+   const stay = apiReadQuarantine_().filter(function (s) { return s["Quarantine ID"] === stayId; })[0];
+   if (!stay) throw apiError_("NOT_FOUND", "That quarantine no longer exists.");
+   if (!apiCan_(user, "workInTanks")) throw apiError_("FORBIDDEN", "You can't add to a quarantine.");
+   if (!apiCanLogTank_(user, stay["Tank ID"])) throw apiError_("FORBIDDEN", "You can't work in that tank.");
+
+   const when = apiParseDate_(String(req.observedOn || "").slice(0, 10) || apiTodayText_());
+   const appetites = apiQuarantineOptions_(QN_CONFIG.appetiteList, QN_CONFIG.appetites);
+   const want = String(req.appetite || "").trim();
+   const appetite = appetites.filter(function (a) { return a.toLowerCase() === want.toLowerCase(); })[0] || "";
+   const notes = String(req.notes || "").trim();
+   const concern = req.concern === true || String(req.concern) === "true";
+   // A row with no appetite, no note and no flag records nothing.
+   if (!appetite && !notes && !concern) throw apiError_("INVALID", "Add an appetite, a note, or flag a concern.");
+
+   const sheet = apiObservationsSheet_();
+   const rows = apiReadObservations_();
+   const id = apiNextSeqId_(rows, "Observation ID", QN_CONFIG.prefix);
+   apiAppendRow_(sheet, {
+      "Observation ID": id, "Quarantine ID": stayId, "Observed On": when,
+      "Appetite": appetite, "Concern": concern, "Notes": notes,
+      "Recorded By": apiWho_(user), "Recorded At": new Date(), "Status": "Active"
+   });
+
+   apiLog_(user, "Add", QN_CONFIG.sheetName, id,
+           stayId + " " + apiSpeciesLabel_(stay["Species ID"]) + " on " + apiDateText_(when) +
+           ": " + [appetite, concern ? "concern flagged" : "", notes].filter(String).join(", "));
+   return { id: id };
+}
+
+// A mistyped observation is retired rather than deleted, so the run of days
+// stays intact and you can see that something was taken back.
+function apiRetireObservation_(req, user) {
+   const sheet = apiObservationsSheet_();
+   const rec = apiReadObservations_().filter(function (o) { return o["Observation ID"] === String(req.id || "").trim(); })[0];
+   if (!rec) throw apiError_("NOT_FOUND", "That observation no longer exists.");
+   const stay = apiReadQuarantine_().filter(function (s) { return s["Quarantine ID"] === rec["Quarantine ID"]; })[0];
+   if (!apiCan_(user, "workInTanks")) throw apiError_("FORBIDDEN", "You can't change a quarantine.");
+   if (stay && !apiCanLogTank_(user, stay["Tank ID"])) throw apiError_("FORBIDDEN", "You can't work in that tank.");
+   apiLog_(user, "Retire", QN_CONFIG.sheetName, rec["Observation ID"],
+           "Observation on " + apiDateText_(rec["Observed On"]) + " taken back");
+   apiWriteChanges_(sheet, rec._row, rec, { "Status": "Retired" });
+   return { id: rec["Observation ID"] };
 }
 
 // "FS-36 Dwarf Neon Rainbowfish" for a log line.
