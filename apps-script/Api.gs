@@ -193,6 +193,8 @@ function apiRoute_(req, user) {
       case "startQuarantine":     return apiWrite_(() => apiStartQuarantine_(req, user));
       case "addQuarantineOutcome":return apiWrite_(() => apiAddQuarantineOutcome_(req, user));
       case "retireQuarantineOutcome": return apiWrite_(() => apiRetireQuarantineOutcome_(req, user));
+      case "linkQuarantineTreatment":   return apiWrite_(() => apiLinkQuarantineTreatment_(req, user));
+      case "unlinkQuarantineTreatment": return apiWrite_(() => apiUnlinkQuarantineTreatment_(req, user));
       case "retireTankVolume":    return apiWrite_(() => apiRetireTankVolume_(req, user));
       case "retireWaterChange":   return apiWrite_(() => apiRetireWaterChange_(req, user));
       // AI helper (Ai.gs)
@@ -433,6 +435,7 @@ function apiLimitToAssignedTanks_(out, user) {
       const stays = {};
       out.quarantine.forEach(r => stays[r["Quarantine ID"]] = true);
       if (out.quarantineOutcomes) out.quarantineOutcomes = out.quarantineOutcomes.filter(o => stays[o["Quarantine ID"]]);
+      if (out.quarantineTreatments) out.quarantineTreatments = out.quarantineTreatments.filter(x => stays[x["Quarantine ID"]]);
    }
 }
 

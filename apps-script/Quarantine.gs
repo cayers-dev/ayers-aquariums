@@ -45,6 +45,18 @@ const QO_CONFIG = {
    formats: { "F2:F": "m/d/yyyy", "I2:I": "m/d/yyyy h:mm am/pm" }
 };
 
+// Medication goes in the water, so it treats the TANK, not a fish. A course
+// belongs to the tank and stays there; this table only records which stays it
+// was meant for, which is what stops a second course being started for a tank
+// that is already being dosed. Retiring a link never touches the course.
+const QX_CONFIG = {
+   sheetName: "Quarantine Treatments",
+   prefix: "QX-",
+   headers: ["Link ID", "Quarantine ID", "Treatment ID", "Linked On", "Linked By", "Notes", "Status"],
+   widths: { 6: 300 },
+   formats: { "D2:D": "m/d/yyyy h:mm am/pm" }
+};
+
 
 // ------------------------------------------------------------
 // Tabs and lists
@@ -56,6 +68,10 @@ function apiQuarantineSheet_() {
 
 function apiOutcomesSheet_() {
    return apiPriceTab_(QO_CONFIG.sheetName, QO_CONFIG.headers, QO_CONFIG.widths, QO_CONFIG.formats);
+}
+
+function apiQuarantineTreatmentsSheet_() {
+   return apiPriceTab_(QX_CONFIG.sheetName, QX_CONFIG.headers, QX_CONFIG.widths, QX_CONFIG.formats);
 }
 
 // Puts the starting options on the Lookups tab, only where that list is empty,
@@ -89,6 +105,21 @@ function apiReadOutcomes_() {
    return apiReadPriceTab_(QO_CONFIG.sheetName, "Outcome ID");
 }
 
+function apiReadQuarantineTreatments_() {
+   return apiReadPriceTab_(QX_CONFIG.sheetName, "Link ID");
+}
+
+// The live links for one course. Used to warn that a dose change reaches more
+// than the stay in front of you, and that ending a stay leaves the course running.
+function apiTreatmentStays_(treatmentId, links, stays) {
+   const live = (links || apiReadQuarantineTreatments_())
+      .filter(function (x) { return x["Treatment ID"] === treatmentId && x["Status"] !== "Retired"; });
+   const byId = {};
+   (stays || apiReadQuarantine_()).forEach(function (s) { byId[s["Quarantine ID"]] = s; });
+   return live.map(function (x) { return byId[x["Quarantine ID"]]; })
+              .filter(function (s) { return !!s; });
+}
+
 // How many of a stay's fish are already accounted for.
 function apiOutcomeCount_(quarantineId, outcomes) {
    return (outcomes || apiReadOutcomes_())
@@ -101,6 +132,7 @@ function apiQuarantineBootstrap_(user) {
    return {
       quarantine: apiReadQuarantine_(),
       quarantineOutcomes: apiReadOutcomes_(),
+      quarantineTreatments: apiReadQuarantineTreatments_(),
       quarantineReasons: apiQuarantineOptions_(QT_CONFIG.reasonList, QT_CONFIG.reasons),
       quarantineDispositions: apiQuarantineOptions_(QT_CONFIG.dispositionList, QT_CONFIG.dispositions),
       quarantineDefaults: { tankId: QT_CONFIG.defaultTank, days: QT_CONFIG.defaultDays }
@@ -253,7 +285,31 @@ function apiAddQuarantineOutcome_(req, user) {
            (movedTo ? " -> " + apiTankLabel_(movedTo) : "") +
            ". " + nowDone + " of " + total + " accounted for" + (closed ? ", stay closed." : "."));
    return { id: id, accountedFor: nowDone, total: total, closed: closed,
-            remaining: Math.max(total - nowDone, 0) };
+            remaining: Math.max(total - nowDone, 0),
+            // Closing a stay never stops a course: the tank is still being dosed,
+            // and often still holds other fish. The screen says so instead.
+            coursesLeftRunning: closed ? apiStayCourses_(stay) : [] };
+}
+
+// The courses attached to a stay that are still active, and whether each one is
+// now attached to no other open stay - the case where ending the stay probably
+// means the course is finished too.
+function apiStayCourses_(stay) {
+   const links = apiReadQuarantineTreatments_().filter(function (x) {
+      return x["Quarantine ID"] === stay["Quarantine ID"] && x["Status"] !== "Retired";
+   });
+   if (!links.length) return [];
+   const courses = apiReadPriceTab_(TRT_CONFIG.sheetName, "Treatment ID");
+   const stays = apiReadQuarantine_();
+   return links.map(function (x) {
+      const c = courses.filter(function (t) { return t["Treatment ID"] === x["Treatment ID"]; })[0];
+      if (!c || c["Status"] !== "Active") return null;
+      const others = apiTreatmentStays_(x["Treatment ID"], null, stays).filter(function (s) {
+         return s["Quarantine ID"] !== stay["Quarantine ID"] && s["Stay Status"] !== "Closed";
+      });
+      return { id: c["Treatment ID"], productId: c["Product ID"], onlyStay: others.length === 0,
+               otherStays: others.map(function (s) { return s["Quarantine ID"]; }) };
+   }).filter(function (c) { return !!c; });
 }
 
 // Marks the stay closed and takes the fish out of the quarantine tank's stocking.
@@ -310,6 +366,71 @@ function apiRetireQuarantineOutcome_(req, user) {
    }
    apiLog_(user, "Edit", QO_CONFIG.sheetName, rec["Outcome ID"], "Retired; the stay is open again.");
    return { id: rec["Outcome ID"] };
+}
+
+// ------------------------------------------------------------
+// Attaching a treatment to a stay
+// req: { quarantineId, treatmentId, notes }
+// ------------------------------------------------------------
+
+function apiLinkQuarantineTreatment_(req, user) {
+   const stayId = String(req.quarantineId || "").trim();
+   const trtId = String(req.treatmentId || "").trim();
+   const stays = apiReadQuarantine_();
+   const stay = stays.filter(function (s) { return s["Quarantine ID"] === stayId; })[0];
+   if (!stay) throw apiError_("NOT_FOUND", "That quarantine no longer exists.");
+   if (!apiCan_(user, "workInTanks")) throw apiError_("FORBIDDEN", "You can't change a quarantine.");
+   if (!apiCanLogTank_(user, stay["Tank ID"])) throw apiError_("FORBIDDEN", "You can't work in that tank.");
+
+   const course = apiReadPriceTab_(TRT_CONFIG.sheetName, "Treatment ID")
+      .filter(function (t) { return t["Treatment ID"] === trtId; })[0];
+   if (!course) throw apiError_("NOT_FOUND", "That treatment no longer exists.");
+   // The water a course doses is one tank's water. Attaching another tank's
+   // course here would say these fish are being treated when they are not.
+   if (course["Tank ID"] !== stay["Tank ID"]) {
+      throw apiError_("INVALID", "That course is dosing " + apiTankLabel_(course["Tank ID"]) +
+                                 ", not " + apiTankLabel_(stay["Tank ID"]) + ".");
+   }
+
+   const links = apiReadQuarantineTreatments_();
+   const dupe = links.filter(function (x) {
+      return x["Quarantine ID"] === stayId && x["Treatment ID"] === trtId && x["Status"] !== "Retired";
+   })[0];
+   if (dupe) throw apiError_("INVALID", "That course is already attached to this stay.");
+
+   const sheet = apiQuarantineTreatmentsSheet_();
+   const id = apiNextSeqId_(links, "Link ID", QX_CONFIG.prefix);
+   apiAppendRow_(sheet, {
+      "Link ID": id, "Quarantine ID": stayId, "Treatment ID": trtId,
+      "Linked On": new Date(), "Linked By": apiWho_(user),
+      "Notes": String(req.notes || "").trim(), "Status": "Active"
+   });
+
+   apiLog_(user, "Link", QX_CONFIG.sheetName, id,
+           trtId + " attached to " + stayId + " (" + apiSpeciesLabel_(stay["Species ID"]) +
+           " in " + apiTankLabel_(stay["Tank ID"]) + ")");
+   // Everything the course already is, so the screen can say what these fish
+   // are getting without a second call.
+   return { id: id, treatment: course, alsoOn: apiTreatmentStays_(trtId, null, stays)
+      .filter(function (s) { return s["Quarantine ID"] !== stayId; })
+      .map(function (s) { return { id: s["Quarantine ID"], species: apiSpeciesLabel_(s["Species ID"]) }; }) };
+}
+
+// Detaching says "this course wasn't for these fish" - it never stops the
+// course, because the tank's water is still dosed either way.
+function apiUnlinkQuarantineTreatment_(req, user) {
+   const sheet = apiQuarantineTreatmentsSheet_();
+   const links = apiReadQuarantineTreatments_();
+   const rec = links.filter(function (x) { return x["Link ID"] === String(req.id || "").trim(); })[0];
+   if (!rec) throw apiError_("NOT_FOUND", "That link no longer exists.");
+   const stay = apiReadQuarantine_().filter(function (s) { return s["Quarantine ID"] === rec["Quarantine ID"]; })[0];
+   if (!apiCan_(user, "workInTanks")) throw apiError_("FORBIDDEN", "You can't change a quarantine.");
+   if (stay && !apiCanLogTank_(user, stay["Tank ID"])) throw apiError_("FORBIDDEN", "You can't work in that tank.");
+
+   apiLog_(user, "Unlink", QX_CONFIG.sheetName, rec["Link ID"],
+           rec["Treatment ID"] + " detached from " + rec["Quarantine ID"] + "; the course is still running");
+   apiWriteChanges_(sheet, rec._row, rec, { "Status": "Retired" });
+   return { id: rec["Link ID"], treatmentId: rec["Treatment ID"] };
 }
 
 // "FS-36 Dwarf Neon Rainbowfish" for a log line.

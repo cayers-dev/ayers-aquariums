@@ -497,6 +497,7 @@
     state.filterCleaningOptions = r.filterCleaningOptions || [];
     state.quarantine = r.quarantine || [];
     state.quarantineOutcomes = r.quarantineOutcomes || [];
+    state.quarantineTreatments = r.quarantineTreatments || [];
     state.quarantineReasons = r.quarantineReasons || [];
     state.quarantineDispositions = r.quarantineDispositions || [];
     state.quarantineDefaults = r.quarantineDefaults || { tankId: "TK-11", days: 14 };
@@ -1531,7 +1532,9 @@
 
 
   // Start or edit a course. tankId preselects a tank; id edits an existing course.
-  function treatmentForm(tankId, id) {
+  // forStay: a quarantine the new course was started from. The course still
+  // belongs to the tank; the stay is just recorded as what it was started for.
+  function treatmentForm(tankId, id, forStay) {
     const t = id ? findTreatment(id) : null;
     if (id && !t) return;
     const tanks = state.data.tanks.filter(x => canEditTank(x["Tank ID"]) && (!isRetired(x) || (t && t["Tank ID"] === x["Tank ID"])));
@@ -1653,8 +1656,21 @@
                           startDate: vals.startDate, waterChange: vals.waterChange,
                           removeCarbon: !!vals.removeCarbon, notes: vals.notes };
         if (!t && !payload.productId) throw new Error("Choose a medication or supplement.");
-        return t ? write("updateTreatment", Object.assign({ id: id }, payload), "Treatment saved")
-                 : write("addTreatment", payload, "Treatment started");
+        if (t) return write("updateTreatment", Object.assign({ id: id }, payload), "Treatment saved");
+        if (!forStay) return write("addTreatment", payload, "Treatment started");
+        // Started from a stay: save the course, then record which fish it was for.
+        // A link that fails must not lose the course, which is the real record.
+        return write("addTreatment", payload, "Treatment started").then(async res => {
+          // addTreatment answers { added: "TRT-12" } — the id itself, not a record.
+          const made = res && (typeof res.added === "string" ? res.added : (res.added || {}).id);
+          if (!made) return res;
+          try {
+            await write("linkQuarantineTreatment", { quarantineId: forStay, treatmentId: made }, "");
+          } catch (err) {
+            toast("Course started, but it couldn’t be attached to the stay: " + err.message, true);
+          }
+          return res;
+        });
       }
     });
   }
@@ -5446,6 +5462,20 @@
   const qtLeft = q => Math.max((num(q["Count"]) || 0) - qtAccounted(q["Quarantine ID"]), 0);
   const canQuarantine = id => can("allTanks") || (can("workInTanks") && state.me && state.me.tanks.indexOf(id) !== -1);
 
+  // Medication treats the tank's water, so a course is never owned by a stay.
+  // These links only say which stay a course was meant for.
+  const qtLinks = stayId => (state.quarantineTreatments || [])
+    .filter(x => x["Quarantine ID"] === stayId && x["Status"] !== "Retired");
+  const qtCourses = stayId => qtLinks(stayId)
+    .map(x => ({ link: x, trt: findTreatment(x["Treatment ID"]) }))
+    .filter(c => !!c.trt);
+  // The other open stays a course is also meant for — what makes a dose change
+  // here reach further than the fish on this screen.
+  const qtStaysOn = (trtId, exceptStayId) => (state.quarantineTreatments || [])
+    .filter(x => x["Treatment ID"] === trtId && x["Status"] !== "Retired" && x["Quarantine ID"] !== exceptStayId)
+    .map(x => (state.quarantine || []).find(q => q["Quarantine ID"] === x["Quarantine ID"]))
+    .filter(q => q && q["Stay Status"] !== "Closed");
+
   // Days left against the expected end, which is what you actually want to know.
   function qtDaysLeft(q) {
     const end = q["Expected End"] ? midnight(parseDT(String(q["Expected End"]).slice(0, 10))) : null;
@@ -5514,18 +5544,101 @@
           line("Source", q["Source"] || (q["From Tank ID"] ? tankName(q["From Tank ID"]) : "")) +
           line("Notes", q["Notes"]) +
         '</div>' +
+        qtCourseBlock(q, mayEdit) +
         (outs.length
           ? '<h4 style="margin:16px 0 6px">How it ended</h4><div class="card list">' +
             outs.map(o => '<div class="list-item"><div class="body"><div class="title">' +
               esc((num(o["Count"]) || 0) + " \u00d7 " + o["Disposition"] + (o["Moved To"] ? " \u2192 " + tankName(o["Moved To"]) : "")) + '</div>' +
               '<div class="sub">' + esc([fmtDate(String(o["Happened On"]).slice(0, 10)), o["Notes"]].filter(Boolean).join(" \u00b7 ")) + '</div></div>' +
-              (mayEdit ? '<button class="btn danger small" data-act="qt-undo" data-id="' + esc(o["Outcome ID"]) + '">Undo</button>' : "") +
+              (mayEdit ? '<button type="button" class="btn danger small" data-act="qt-undo" data-id="' + esc(o["Outcome ID"]) + '">Undo</button>' : "") +
               '</div>').join("") + '</div>'
           : ""),
       onSubmit: left > 0 && mayEdit ? () => { closeAllSheets(); qtOutcomeForm(id); } : null
     });
   }
 
+
+  // The courses dosing this stay's water. The wording keeps saying "the tank",
+  // because that is what is actually being medicated.
+  function qtCourseBlock(q, mayEdit) {
+    const stayId = q["Quarantine ID"];
+    const mine = qtCourses(stayId);
+    const spare = treatmentsFor(q["Tank ID"]).filter(t =>
+      trtActive(t) && !mine.some(c => c.trt["Treatment ID"] === t["Treatment ID"]));
+    const row = c => {
+      const t = c.trt;
+      const shared = qtStaysOn(t["Treatment ID"], stayId);
+      const bits = [trtDoseText(t) + " " + trtEveryText(t), trtEndsText(t)];
+      if (trtActive(t)) bits.push(dueText(t));
+      return '<div class="list-item' + (trtActive(t) ? "" : " retired") + '">' +
+        '<div class="body" data-act="qt-trt" data-id="' + esc(t["Treatment ID"]) + '">' +
+          '<div class="title">' + esc(trtName(t)) + '</div>' +
+          '<div class="sub">' + esc(bits.filter(Boolean).join(" · ")) + '</div>' +
+          (shared.length
+            ? '<div class="sub">Also for ' + esc(shared.map(s => speciesLabel(s["Species ID"])).join(", ")) +
+              ' — a change to the dose reaches them too.</div>'
+            : "") +
+        '</div>' +
+        (mayEdit ? '<button type="button" class="btn danger small" data-act="qt-unlink" data-id="' + esc(c.link["Link ID"]) + '">Detach</button>' : "") +
+        '</div>';
+    };
+    return '<h4 style="margin:16px 0 6px">Treatment</h4>' +
+      (mine.length ? '<div class="card list">' + mine.map(row).join("") + '</div>'
+                   : '<div class="card pad"><div class="sub">Nothing dosing this tank for these fish yet.</div></div>') +
+      (mayEdit
+        ? '<div style="margin:8px 0 4px">' +
+            (spare.length
+              ? '<button type="button" class="btn small" data-act="qt-attach" data-id="' + esc(stayId) + '">Attach a course already running</button> '
+              : "") +
+            '<button type="button" class="btn small" data-act="qt-newtrt" data-id="' + esc(stayId) + '">Start a new course</button>' +
+          '</div>' +
+          '<div class="hint">The medication goes in the water, so a course treats the whole tank. ' +
+          'Attaching one records that it was meant for these fish — it never starts a second course.</div>'
+        : "");
+  }
+
+  // Attaching a course that is already dosing this tank, which is what stops a
+  // duplicate being started for water that is already being treated.
+  function qtAttachForm(stayId) {
+    const q = (state.quarantine || []).find(x => x["Quarantine ID"] === stayId);
+    if (!q) return;
+    const mine = qtCourses(stayId);
+    const spare = treatmentsFor(q["Tank ID"]).filter(t =>
+      trtActive(t) && !mine.some(c => c.trt["Treatment ID"] === t["Treatment ID"]));
+    if (!spare.length) { toast("No other course is running in " + tankName(q["Tank ID"]) + "."); return; }
+    openSheet({
+      title: "Attach a course",
+      submitLabel: "Attach",
+      body:
+        '<div class="hint" style="margin-bottom:12px">Courses already dosing ' + esc(tankName(q["Tank ID"])) + '.</div>' +
+        '<div class="field"><label for="f_qxtrt">Course</label><select id="f_qxtrt">' +
+          spare.map(t => '<option value="' + esc(t["Treatment ID"]) + '">' +
+            esc(trtName(t) + " — " + trtDoseText(t) + " " + trtEveryText(t)) + '</option>').join("") +
+        '</select></div>' +
+        '<div class="field"><label for="f_qxnotes">Notes</label><textarea id="f_qxnotes" rows="2" placeholder="Started for the new rainbowfish"></textarea></div>',
+      onSubmit: async (vals, form) => write("linkQuarantineTreatment", {
+        quarantineId: stayId, treatmentId: $("#f_qxtrt", form).value,
+        notes: $("#f_qxnotes", form).value
+      }, "Course attached")
+    });
+  }
+
+  // Detaching says the course wasn't for these fish. It keeps running, because
+  // the tank's water is dosed either way.
+  async function qtUnlink(linkId) {
+    const link = (state.quarantineTreatments || []).find(x => x["Link ID"] === linkId);
+    const t = link && findTreatment(link["Treatment ID"]);
+    const ok = await confirmSheet({
+      title: "Detach this course?",
+      body: '<p>' + esc(t ? trtName(t) : "The course") + ' keeps running and keeps dosing ' +
+            esc(t ? tankName(t["Tank ID"]) : "the tank") +
+            '. Detaching only records that it wasn’t meant for these fish.</p>' +
+            '<p class="sub">To actually stop it, stop the course on the tank’s treatments screen.</p>',
+      yes: "Detach", no: "Keep it"
+    });
+    if (!ok) return;
+    await write("unlinkQuarantineTreatment", { id: linkId }, "Course detached");
+  }
 
   // Starting a stay. Species can be one off the list or a brand new one, since a
   // fish you have never kept before is exactly the kind that arrives in a bag.
@@ -5634,7 +5747,20 @@
           quarantineId: id, count: String(n), disposition: d,
           movedTo: d === MOVED_TO ? $("#f_qotank", form).value : "",
           happenedOn: $("#f_qowhen", form).value, notes: $("#f_qonotes", form).value
-        }, "Recorded");
+        }, res => {
+          // The stay is over; the tank's water is still being dosed. Say so,
+          // because that is the moment the course is easiest to forget about.
+          const left = (res && res.coursesLeftRunning) || [];
+          if (!left.length) return "Recorded";
+          const names = left.map(c => {
+            const m = findRec("medications", c.productId);
+            return m ? TYPES.medications.title(m) : c.id;
+          }).join(", ");
+          const only = left.every(c => c.onlyStay);
+          return "Recorded. " + names + (left.length > 1 ? " are" : " is") + " still dosing " +
+                 tankName(q["Tank ID"]) +
+                 (only ? " — stop the course if it was only for these fish." : ".");
+        });
       }
     });
   }
@@ -6594,6 +6720,16 @@
       case "start-qt": startQuarantineForm(d.tank); break;
       case "qt-open": qtStaySheet(d.id); break;
       case "qt-undo": qtUndoOutcome(d.id); break;
+      case "qt-attach": closeAllSheets(); qtAttachForm(d.id); break;
+      case "qt-unlink": qtUnlink(d.id); break;
+      case "qt-newtrt": {
+        // A new course belongs to the tank, so it opens the tank's own form;
+        // once saved it is attached to the stay it was started from.
+        const q = (state.quarantine || []).find(x => x["Quarantine ID"] === d.id);
+        if (q) { closeAllSheets(); treatmentForm(q["Tank ID"], null, d.id); }
+        break;
+      }
+      case "qt-trt": closeAllSheets(); location.hash = "#/treatment/" + d.id; break;
       case "volume-entry": volumeEntry(d.id); break;
       case "log-wc": e.stopPropagation(); waterChangeForm(d.tank); break;
       case "toggle-list": {
@@ -6781,7 +6917,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "81";
+  const APP_VERSION = "82";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });
