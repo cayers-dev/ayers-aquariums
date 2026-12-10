@@ -49,8 +49,8 @@ function apiTreatmentsBootstrap_(lists) {
       const t = String(d["Treatment ID"] || "");
       if (!t) return;
       counts[t] = (counts[t] || 0) + 1;
-      const given = d["Given At"] instanceof Date ? d["Given At"] : new Date(d["Given At"]);
-      if (!isNaN(given.getTime()) && (!latest[t] || given > latest[t])) latest[t] = given;
+      const given = apiLocalDate_(d["Given At"]);
+      if (given && !isNaN(given.getTime()) && (!latest[t] || given > latest[t])) latest[t] = given;
    });
    const treatments = apiReadTreatments_().map(function (r) {
       const o = strip(r);
@@ -155,13 +155,13 @@ function apiWeekdayLabel_(stored) {
 // dosed this morning is due next time round, not still due today.
 function apiNextDoseDate_(rec, doseCount, lastDose, today) {
    if (String(rec["Status"]) !== "Active") return "";
-   const start = rec["Start Date"] instanceof Date ? rec["Start Date"] : new Date(rec["Start Date"]);
-   if (isNaN(start.getTime())) return "";
+   const start = apiLocalDate_(rec["Start Date"]);
+   if (!start || isNaN(start.getTime())) return "";
    const ends = String(rec["Ends On"] || (rec["Total Doses"] === "" ? "manual" : "doses"));
    if (ends === "doses" && rec["Total Doses"] !== "" && doseCount >= Number(rec["Total Doses"])) return "";
    const now = today || new Date();
    const midnight = function (d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
-   const last = lastDose ? (lastDose instanceof Date ? lastDose : new Date(lastDose)) : null;
+   const last = lastDose ? apiLocalDate_(lastDose) : null;
    const lastDay = last && !isNaN(last.getTime()) ? midnight(last) : null;
    let next;
    if (String(rec["Days Of Week"] || "").trim()) {
@@ -183,8 +183,8 @@ function apiNextDoseDate_(rec, doseCount, lastDose, today) {
    }
    if (!next) return "";
    if (ends === "date" && rec["End Date"]) {
-      const end = rec["End Date"] instanceof Date ? rec["End Date"] : new Date(rec["End Date"]);
-      if (!isNaN(end.getTime()) && next > end) return "";
+      const end = apiLocalDate_(rec["End Date"]);
+      if (end && !isNaN(end.getTime()) && next > end) return "";
    }
    return Utilities.formatDate(next, apiSs_().getSpreadsheetTimeZone(), "yyyy-MM-dd");
 }
@@ -203,8 +203,8 @@ function apiTreatmentHow_(v) {
 
 function apiDateText_(d) {
    if (!d) return "";
-   const date = d instanceof Date ? d : new Date(d);
-   return isNaN(date.getTime()) ? String(d) : Utilities.formatDate(date, apiSs_().getSpreadsheetTimeZone(), "yyyy-MM-dd");
+   const date = apiLocalDate_(d);
+   return !date || isNaN(date.getTime()) ? String(d) : Utilities.formatDate(date, apiSs_().getSpreadsheetTimeZone(), "yyyy-MM-dd");
 }
 
 // The dose unit as spelled on the Dose Unit list; an Admin's new unit is added to it.

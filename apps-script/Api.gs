@@ -1052,6 +1052,23 @@ function apiParseDate_(v) {
    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
 }
 
+// Reads a date that came back off a sheet, which apiReadPriceTab_ hands over as
+// "2026-12-10" or "2026-12-10 07:47" text rather than a Date.
+//
+// Never use new Date(string) for these. It reads a bare yyyy-MM-dd as UTC, so
+// anywhere west of Greenwich it lands on the previous day: a treatment starting
+// today came out due yesterday. This builds the date in local time, matching
+// parseDT on the client so both ends agree on which day it is.
+function apiLocalDate_(v) {
+   if (v instanceof Date) return v;
+   // new Date(null) is the epoch rather than invalid, so empties are ruled out first.
+   if (v === null || v === undefined || String(v).trim() === "") return null;
+   const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/.exec(String(v));
+   if (m) return new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0));
+   const d = new Date(v);
+   return isNaN(d.getTime()) ? null : d;
+}
+
 // Field: value list for the Change Log.
 function apiDescribe_(values) {
    const tz = apiSs_().getSpreadsheetTimeZone();
