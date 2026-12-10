@@ -495,6 +495,11 @@
     state.lookups = r.lookups || [];
     state.receiptLines = r.receiptLines || [];
     state.filterCleaningOptions = r.filterCleaningOptions || [];
+    state.quarantine = r.quarantine || [];
+    state.quarantineOutcomes = r.quarantineOutcomes || [];
+    state.quarantineReasons = r.quarantineReasons || [];
+    state.quarantineDispositions = r.quarantineDispositions || [];
+    state.quarantineDefaults = r.quarantineDefaults || { tankId: "TK-11", days: 14 };
     state.tankVolumes = r.tankVolumes || [];
     state.tankVolumeHows = r.tankVolumeHows || [];
     state.treatments = r.treatments || [];
@@ -699,6 +704,7 @@
       case "changelog": view = isAdmin() ? viewChangeLog() : viewHome(); break;
       case "tanktests": view = route.args[0] ? viewTankTests(route.args[0]) : viewTanks(); break;
       case "tankvolumes": view = route.args[0] ? viewTankVolumes(route.args[0]) : viewTanks(); break;
+      case "quarantine": view = route.args[0] ? viewQuarantine(route.args[0]) : viewTanks(); break;
       case "lists": view = can("manageLists") ? viewLists() : viewHome(); break;
       case "wish": view = route.args[0] ? viewWish(route.args[0]) : viewWishlist(); break;
       case "account": view = viewAccount(); break;
@@ -2424,7 +2430,7 @@
       title: t["Tank Name"], back: true,
       after: stickHero,
       html: hero + photosSection("tanks", t) + group("species", "Livestock") + group("equipment", "Equipment") + group("plants", "Plants") + group("foods", "Food") +
-            wishSection(id) + volumeSection(id) + waterSection(id) + maintSection(id) + tankNotesSection(id) + (state.hasTreatments ? treatmentSection(id, { showPast: true }) : "") + paramsHtml + receiptsSection(id) + detailsSection("tanks", t, "Tank details") + removedHtml
+            wishSection(id) + quarantineSection(id) + volumeSection(id) + waterSection(id) + maintSection(id) + tankNotesSection(id) + (state.hasTreatments ? treatmentSection(id, { showPast: true }) : "") + paramsHtml + receiptsSection(id) + detailsSection("tanks", t, "Tank details") + removedHtml
     };
   }
 
@@ -5418,6 +5424,235 @@
     });
   }
 
+
+  // ------------------------------------------------------------------
+  // Quarantine
+  // A stay is a batch with a count, because fish arrive in batches. How it ENDS
+  // is one or more outcomes, because a batch rarely leaves as a batch: six can
+  // go four to one tank, one to another and one in the bin.
+  // ------------------------------------------------------------------
+
+  const speciesName = id => { const r = findRec("species", id); return r ? r["Common Name"] : id; };
+  const speciesLabel = id => id + (speciesName(id) !== id ? " " + speciesName(id) : "");
+  const MOVED_TO = "Moved to a tank";
+
+  const qtStays = tankId => (state.quarantine || [])
+    .filter(q => q["Status"] !== "Retired" && (!tankId || q["Tank ID"] === tankId))
+    .sort((a, b) => String(b["Start Date"]).localeCompare(String(a["Start Date"])));
+  const qtOpen = tankId => qtStays(tankId).filter(q => q["Stay Status"] !== "Closed");
+  const qtOutcomes = id => (state.quarantineOutcomes || [])
+    .filter(o => o["Quarantine ID"] === id && o["Status"] !== "Retired");
+  const qtAccounted = id => qtOutcomes(id).reduce((n, o) => n + (num(o["Count"]) || 0), 0);
+  const qtLeft = q => Math.max((num(q["Count"]) || 0) - qtAccounted(q["Quarantine ID"]), 0);
+  const canQuarantine = id => can("allTanks") || (can("workInTanks") && state.me && state.me.tanks.indexOf(id) !== -1);
+
+  // Days left against the expected end, which is what you actually want to know.
+  function qtDaysLeft(q) {
+    const end = q["Expected End"] ? midnight(parseDT(String(q["Expected End"]).slice(0, 10))) : null;
+    return end ? Math.round((end - midnight(new Date())) / 864e5) : null;
+  }
+  function qtDueText(q) {
+    const d = qtDaysLeft(q);
+    if (d === null) return "";
+    if (d < 0) return d === -1 ? "1 day over" : (-d) + " days over";
+    return d === 0 ? "Due out today" : d === 1 ? "1 day left" : d + " days left";
+  }
+
+  function quarantineSection(tankId) {
+    const open = qtOpen(tankId);
+    const past = qtStays(tankId).filter(q => q["Stay Status"] === "Closed");
+    if (!open.length && !past.length && !canQuarantine(tankId)) return "";
+    return '<div class="section"><div class="section-head"><h3>Quarantine</h3>' +
+      (past.length ? '<a class="btn small" href="#/quarantine/' + encodeURIComponent(tankId) + '">History</a>' : "") +
+      '</div><div class="card list">' +
+      (open.map(qtRow).join("") || '<div class="empty">Nothing in quarantine here.</div>') +
+      '</div>' +
+      (canQuarantine(tankId) ? '<div class="actions"><button class="btn' + (open.length ? "" : " primary") + '" data-act="start-qt" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'Start a quarantine</button></div>' : "") +
+      '</div>';
+  }
+
+  function qtRow(q) {
+    const left = qtLeft(q);
+    const over = (qtDaysLeft(q) || 0) < 0 && q["Stay Status"] !== "Closed";
+    return '<div class="list-item" data-act="qt-open" data-id="' + esc(q["Quarantine ID"]) + '"><div class="body">' +
+      '<div class="title">' + esc((num(q["Count"]) || 0) + " \u00d7 " + speciesName(q["Species ID"])) +
+        (q["Stay Status"] === "Closed" ? ' <span class="sub">\u00b7 closed</span>'
+          : ' <span class="pill' + (over ? " warn" : "") + '">' + esc(qtDueText(q)) + '</span>') + '</div>' +
+      '<div class="sub">' + esc([q["Quarantine ID"], q["Reason"],
+          "in since " + fmtDate(String(q["Start Date"]).slice(0, 10)),
+          q["Stay Status"] === "Closed" ? "" : left + " still in"].filter(Boolean).join(" \u00b7 ")) + '</div></div></div>';
+  }
+
+  // One stay, with how it is ending.
+  function viewQuarantine(tankId) {
+    const all = qtStays(tankId);
+    return {
+      title: "Quarantine \u00b7 " + tankName(tankId), back: true,
+      html: (canQuarantine(tankId) ? '<div class="actions" style="margin:0 0 12px"><button class="btn primary" data-act="start-qt" data-tank="' + esc(tankId) + '">' + ICONS.plus + 'Start a quarantine</button></div>' : "") +
+        '<div class="card list">' + (all.map(qtRow).join("") || '<div class="empty">No quarantine recorded for this tank.</div>') + '</div>'
+    };
+  }
+
+  function qtStaySheet(id) {
+    const q = (state.quarantine || []).find(x => x["Quarantine ID"] === id);
+    if (!q) return;
+    const outs = qtOutcomes(id);
+    const left = qtLeft(q);
+    const mayEdit = canQuarantine(q["Tank ID"]);
+    const line = (k, v) => v ? '<div class="sub">' + esc(k + ": " + v) + '</div>' : "";
+    openSheet({
+      title: speciesLabel(q["Species ID"]),
+      submitLabel: left > 0 && mayEdit ? "Record an outcome" : "",
+      body:
+        '<div class="card pad">' +
+          '<div class="vol-line"><span class="v">' + esc(String(num(q["Count"]) || 0)) + '</span> went in' +
+            (q["Stay Status"] === "Closed" ? ' <span class="sub">\u00b7 closed</span>' : ' <span class="sub">\u00b7 ' + esc(left + " still in \u00b7 " + qtDueText(q)) + '</span>') + '</div>' +
+          line("Tank", tankName(q["Tank ID"])) +
+          line("In since", fmtDate(String(q["Start Date"]).slice(0, 10))) +
+          line("Expected out", q["Expected End"] ? fmtDate(String(q["Expected End"]).slice(0, 10)) : "") +
+          line("Reason", q["Reason"]) +
+          line("Source", q["Source"] || (q["From Tank ID"] ? tankName(q["From Tank ID"]) : "")) +
+          line("Notes", q["Notes"]) +
+        '</div>' +
+        (outs.length
+          ? '<h4 style="margin:16px 0 6px">How it ended</h4><div class="card list">' +
+            outs.map(o => '<div class="list-item"><div class="body"><div class="title">' +
+              esc((num(o["Count"]) || 0) + " \u00d7 " + o["Disposition"] + (o["Moved To"] ? " \u2192 " + tankName(o["Moved To"]) : "")) + '</div>' +
+              '<div class="sub">' + esc([fmtDate(String(o["Happened On"]).slice(0, 10)), o["Notes"]].filter(Boolean).join(" \u00b7 ")) + '</div></div>' +
+              (mayEdit ? '<button class="btn danger small" data-act="qt-undo" data-id="' + esc(o["Outcome ID"]) + '">Undo</button>' : "") +
+              '</div>').join("") + '</div>'
+          : ""),
+      onSubmit: left > 0 && mayEdit ? () => { closeAllSheets(); qtOutcomeForm(id); } : null
+    });
+  }
+
+
+  // Starting a stay. Species can be one off the list or a brand new one, since a
+  // fish you have never kept before is exactly the kind that arrives in a bag.
+  function startQuarantineForm(tankId) {
+    const tanks = (state.data.tanks || []).filter(t => t["Status"] !== "Retired");
+    const start = tankId || (state.quarantineDefaults || {}).tankId || "TK-11";
+    const days = (state.quarantineDefaults || {}).days || 14;
+    const reasons = state.quarantineReasons && state.quarantineReasons.length
+      ? state.quarantineReasons : ["New arrival", "Illness", "Injury", "Observation"];
+    const species = (state.data.species || []).filter(x => x["Status"] !== "Retired")
+      .sort((a, b) => String(a["Common Name"]).localeCompare(String(b["Common Name"])));
+    const end = d => { const x = parseDT(d); x.setDate(x.getDate() + days); return fmtISO(x); };
+    openSheet({
+      title: "Start a quarantine",
+      submitLabel: "Start",
+      body:
+        '<div class="field"><label for="f_qttank">Holding tank</label><select id="f_qttank">' +
+          tanks.map(t => '<option value="' + esc(t["Tank ID"]) + '"' + (t["Tank ID"] === start ? " selected" : "") + '>' + esc(t["Tank Name"]) + '</option>').join("") + '</select></div>' +
+        // "Not on the list" sits at the bottom, so opening the form never lands on it.
+        '<div class="field"><label for="f_qtspecies">Fish</label><select id="f_qtspecies">' +
+          '<option value="">\u2014 Choose a fish \u2014</option>' +
+          species.map(x => '<option value="' + esc(x["Species ID"]) + '">' + esc(x["Common Name"]) + '</option>').join("") +
+          '<option value="__new">+ A fish not on the list</option></select></div>' +
+        '<div class="field" id="qt-newname" hidden><label for="f_qtnew">New species name</label><input type="text" id="f_qtnew" autocomplete="off" placeholder="Dwarf Neon Rainbowfish"></div>' +
+        '<div class="field"><label for="f_qtcount">How many</label><input type="text" inputmode="numeric" id="f_qtcount" value="1"></div>' +
+        '<div class="field"><label for="f_qtstart">In on</label><input type="date" id="f_qtstart" value="' + esc(today()) + '"></div>' +
+        '<div class="field"><label for="f_qtend">Expected out</label><input type="date" id="f_qtend" value="' + esc(end(today())) + '"></div>' +
+        '<div class="hint" style="margin:-4px 0 12px">' + days + ' days by default. Move it if you want a longer watch.</div>' +
+        '<div class="field"><label for="f_qtreason">Why</label><select id="f_qtreason">' +
+          reasons.map(r => '<option value="' + esc(r) + '">' + esc(r) + '</option>').join("") + '</select></div>' +
+        '<div class="field"><label for="f_qtfrom">Came from a tank</label><select id="f_qtfrom"><option value="">\u2014 not from a tank \u2014</option>' +
+          tanks.map(t => '<option value="' + esc(t["Tank ID"]) + '">' + esc(t["Tank Name"]) + '</option>').join("") + '</select></div>' +
+        '<div class="field"><label for="f_qtsource">Or where from</label><input type="text" id="f_qtsource" autocomplete="off" placeholder="Aquatic Warehouse"></div>' +
+        '<div class="field"><label for="f_qtnotes">Notes</label><textarea id="f_qtnotes" rows="2"></textarea></div>',
+      onReady: form => {
+        const sel = $("#f_qtspecies", form), fresh = $("#qt-newname", form);
+        const sync = () => { fresh.hidden = sel.value !== "__new"; };
+        sel.addEventListener("change", sync); sync();
+        // Moving the start date carries the expected end with it.
+        const sd = $("#f_qtstart", form), ed = $("#f_qtend", form);
+        sd.addEventListener("change", () => { if (sd.value) ed.value = end(sd.value); });
+      },
+      onSubmit: async (vals, form) => {
+        const count = num($("#f_qtcount", form).value);
+        if (!count || count < 1) throw new Error("How many fish went in?");
+        const picked = $("#f_qtspecies", form).value;
+        const fresh = $("#f_qtnew", form).value.trim();
+        if (!picked) throw new Error("Pick a fish.");
+        if (picked === "__new" && !fresh) throw new Error("Give the name of the new fish.");
+        const sid = picked === "__new" ? "" : picked;
+        const from = $("#f_qtfrom", form).value;
+        const tank = $("#f_qttank", form).value;
+        if (from && from === tank) throw new Error("They can't come from the tank they're going into.");
+        return write("startQuarantine", {
+          tankId: tank, speciesId: sid, newSpecies: sid ? null : { commonName: fresh },
+          count: String(count), startDate: $("#f_qtstart", form).value,
+          expectedEnd: $("#f_qtend", form).value, reason: $("#f_qtreason", form).value,
+          fromTankId: from, source: $("#f_qtsource", form).value, notes: $("#f_qtnotes", form).value
+        }, "Quarantine started");
+      }
+    });
+  }
+
+  // Recording what happened to some or all of them.
+  function qtOutcomeForm(id) {
+    const q = (state.quarantine || []).find(x => x["Quarantine ID"] === id);
+    if (!q) return;
+    const left = qtLeft(q);
+    const tanks = (state.data.tanks || []).filter(t => t["Status"] !== "Retired" && t["Tank ID"] !== q["Tank ID"]);
+    const options = state.quarantineDispositions && state.quarantineDispositions.length
+      ? state.quarantineDispositions : ["Moved to a tank", "Died", "Euthanised", "Returned to store", "Rehomed"];
+    openSheet({
+      title: "What happened",
+      submitLabel: "Record",
+      body:
+        '<p class="hint">' + esc(left + " of " + (num(q["Count"]) || 0) + " " + speciesName(q["Species ID"]) + " still unaccounted for.") + '</p>' +
+        '<div class="field"><label for="f_qocount">How many</label><input type="text" inputmode="numeric" id="f_qocount" value="' + esc(String(left)) + '"></div>' +
+        '<div class="field"><label for="f_qodisp">What happened</label><select id="f_qodisp">' +
+          options.map(o => '<option value="' + esc(o) + '">' + esc(o) + '</option>').join("") + '</select></div>' +
+        '<div class="field" id="qo-tankwrap"><label for="f_qotank">Moved to</label><select id="f_qotank">' +
+          tanks.map(t => '<option value="' + esc(t["Tank ID"]) + '">' + esc(t["Tank Name"]) + '</option>').join("") + '</select></div>' +
+        '<div class="field"><label for="f_qowhen">When</label><input type="date" id="f_qowhen" value="' + esc(today()) + '"></div>' +
+        '<div class="field"><label for="f_qonotes">Notes</label><textarea id="f_qonotes" rows="2"></textarea></div>' +
+        '<div class="hint" id="qo-early" hidden></div>',
+      onReady: form => {
+        const disp = $("#f_qodisp", form), wrap = $("#qo-tankwrap", form), early = $("#qo-early", form);
+        const check = () => {
+          const moving = disp.value === MOVED_TO;
+          wrap.hidden = !moving;
+          // Warn only on a move. A fish that died hasn't been let out early.
+          const d = qtDaysLeft(q);
+          const soon = moving && d !== null && d > 0;
+          early.hidden = !soon;
+          if (soon) early.textContent = "That's " + d + " day" + (d === 1 ? "" : "s") +
+            " before the expected end of " + fmtDate(String(q["Expected End"]).slice(0, 10)) +
+            ". Letting them out early is how something gets into a display tank.";
+        };
+        disp.addEventListener("change", check); check();
+      },
+      onSubmit: async (vals, form) => {
+        const n = num($("#f_qocount", form).value);
+        if (!n || n < 1) throw new Error("How many does this cover?");
+        if (n > left) throw new Error("Only " + left + " are still unaccounted for.");
+        const d = $("#f_qodisp", form).value;
+        return write("addQuarantineOutcome", {
+          quarantineId: id, count: String(n), disposition: d,
+          movedTo: d === MOVED_TO ? $("#f_qotank", form).value : "",
+          happenedOn: $("#f_qowhen", form).value, notes: $("#f_qonotes", form).value
+        }, "Recorded");
+      }
+    });
+  }
+
+  async function qtUndoOutcome(id) {
+    const o = (state.quarantineOutcomes || []).find(x => x["Outcome ID"] === id);
+    if (!o) return;
+    const ok = await confirmSheet({
+      title: "Undo this outcome",
+      body: '<p>Take back <b>' + esc((num(o["Count"]) || 0) + " \u00d7 " + o["Disposition"]) + '</b>?</p>' +
+            '<p class="hint">The stay opens again and those fish go back to being unaccounted for. The outcome is kept, marked retired.</p>',
+      yes: "Undo", no: "Cancel"
+    });
+    if (!ok) return;
+    try { await write("retireQuarantineOutcome", { id: id }, "Outcome undone"); }
+    catch (err) { toast(err.message, true); }
+  }
+
   function waterSection(tankId) {
     const types = activeTypes();
     const latest = types.map(t => { const p = readings(tankId, t["Test Type ID"], true); return p.length ? { t: t, r: p[p.length - 1] } : null; }).filter(Boolean);
@@ -6356,6 +6591,9 @@
       case "edit-role": roleForm(d.role); break;
       case "log-water": logWaterForm(d.tank); break;
       case "set-volume": volumeForm(d.tank); break;
+      case "start-qt": startQuarantineForm(d.tank); break;
+      case "qt-open": qtStaySheet(d.id); break;
+      case "qt-undo": qtUndoOutcome(d.id); break;
       case "volume-entry": volumeEntry(d.id); break;
       case "log-wc": e.stopPropagation(); waterChangeForm(d.tank); break;
       case "toggle-list": {
@@ -6543,7 +6781,7 @@
   window.AA = { gisLoaded: gisLoaded };
 
   // ---------- Updates: reload when a newer version is published ----------
-  const APP_VERSION = "80";
+  const APP_VERSION = "81";
   async function checkForUpdate() {
     try {
       const res = await fetch("version.json?x=" + Date.now(), { cache: "no-store" });
